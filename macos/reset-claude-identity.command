@@ -539,12 +539,12 @@ echo "Login and device IDs are removed. Local chat transcripts and project memor
 if [ "$APPLY" -ne 1 ]; then
   echo
   while true; do
-    printf 'Type 1 to delete the identifiers, or 2 to exit: '
+    printf 'Напишите 1, чтобы удалить идентификаторы, 2 чтобы выйти из программы: '
     if ! read -r answer; then answer=2; fi
     case "$answer" in
       1) break ;;
-      2|"") echo "Exit. Nothing deleted."; exit 0 ;;
-      *) echo "Please type 1 or 2." ;;
+      2|"") echo "Выход из программы."; exit 0 ;;
+      *) echo "Нужно 1 или 2." ;;
     esac
   done
 fi
@@ -617,10 +617,10 @@ show_markers
 
 echo
 if [ "${#FAILED[@]}" -eq 0 ]; then
-  echo "Done. The next Claude launch creates new local IDs."
+  echo "Все хорошо. Локальные идентификаторы удалены."
   exit 0
 fi
 echo "Still present:"
 for t in "${FAILED[@]}"; do echo "  $t"; done
-echo "Fully quit Claude and run this again."
+echo "Не все файлы удалились. Полностью закройте Claude и запустите этот файл ещё раз."
 exit 2

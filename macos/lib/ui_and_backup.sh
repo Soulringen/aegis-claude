@@ -12,7 +12,7 @@ if ! have xcode-select || xcode-select -p >/dev/null 2>&1; then
   if have python3; then PY="python3"; elif have python; then PY="python"; fi
 fi
 
-UI_LANG="en"
+UI_LANG="ru"
 init_lang() {
   local req="${1:-}"
   if [ "$req" = "ru" ] || [ "$req" = "en" ]; then
@@ -27,14 +27,7 @@ init_lang() {
       return
     fi
   fi
-  local sys_loc="${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}"
-  if [ -z "$sys_loc" ] && have defaults; then
-    sys_loc="$(defaults read -g AppleLocale 2>/dev/null || true)"
-  fi
-  case "$sys_loc" in
-    ru*|uk*|be*|kk*) UI_LANG="ru" ;;
-    *) UI_LANG="en" ;;
-  esac
+  UI_LANG="ru"
 }
 
 toggle_lang() {

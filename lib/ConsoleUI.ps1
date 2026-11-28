@@ -94,16 +94,7 @@ function Initialize-AegisLanguage {
         } catch {
         }
     }
-    try {
-        $uiName = [System.Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName.ToLowerInvariant()
-        if ($uiName -in @('ru', 'uk', 'be', 'kk')) {
-            $script:AegisLang = 'ru'
-        } else {
-            $script:AegisLang = 'en'
-        }
-    } catch {
-        $script:AegisLang = 'ru'
-    }
+    $script:AegisLang = 'ru'
 }
 
 function Save-AegisLanguage {
