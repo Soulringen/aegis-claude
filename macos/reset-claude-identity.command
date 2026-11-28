@@ -8,7 +8,8 @@
 # project memory (MEMORY.md) are kept.
 #
 # The Claude.app itself, macOS locale, timezone, public IP, and Safari/Chrome
-# cookies for claude.ai are outside this script.
+# cookies for claude.ai are outside this script (use macos/aegis-claude.command
+# for full network leak checks and process-scoped TZ/WebRTC isolation).
 #
 # Usage:
 #   bash reset-claude-identity.command            # preview, then prompts 1/2
@@ -34,7 +35,17 @@ TMP_ROOT="${TMPDIR:-/tmp}"
 TMP_ROOT="${TMP_ROOT%/}"
 [ -n "$TMP_ROOT" ] || TMP_ROOT="/tmp"
 
-CLAUDE_HOME="$HOME_DIR/.claude"
+CUSTOM_CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-}"
+CUSTOM_CLAUDE_DIR="${CUSTOM_CLAUDE_DIR%/}"
+if [ -n "$CUSTOM_CLAUDE_DIR" ]; then
+  case "$CUSTOM_CLAUDE_DIR" in
+    "$HOME_DIR"/*) CLAUDE_HOME="$CUSTOM_CLAUDE_DIR" ;;
+    *) CLAUDE_HOME="$HOME_DIR/.claude" ;;
+  esac
+else
+  CLAUDE_HOME="$HOME_DIR/.claude"
+fi
+
 APPSUP="$HOME_DIR/Library/Application Support/Claude"
 APPSUP_3P="$HOME_DIR/Library/Application Support/Claude-3p"
 
@@ -42,9 +53,6 @@ APPSUP_3P="$HOME_DIR/Library/Application Support/Claude-3p"
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
-# Prefer built-in macOS JXA (osascript -l JavaScript) so JSON parsing/editing
-# works on every Mac without triggering the Xcode Command Line Tools popup
-# that /usr/bin/python3 shows on a fresh system.
 HAS_OSASCRIPT=0
 if have osascript; then HAS_OSASCRIPT=1; fi
 
@@ -55,8 +63,50 @@ if [ "$HAS_OSASCRIPT" -eq 0 ]; then
   fi
 fi
 
+sha256_str_prefix8() {
+  local s="$1"
+  if have shasum; then
+    printf '%s' "$s" | shasum -a 256 | cut -c1-8
+  elif have openssl; then
+    printf '%s' "$s" | openssl dgst -sha256 | awk '{print $NF}' | cut -c1-8
+  else
+    printf ''
+  fi
+}
+
+claude_keychain_service() {
+  # Matches claude_credential_store_darwin.go:
+  # Default: "Claude Code-credentials"
+  # Custom CLAUDE_CONFIG_DIR: "Claude Code-credentials-<sha256(clean_dir)[:8]>"
+  if [ -n "$CUSTOM_CLAUDE_DIR" ]; then
+    local p8
+    p8="$(sha256_str_prefix8 "$CUSTOM_CLAUDE_DIR")"
+    if [ -n "$p8" ]; then
+      printf 'Claude Code-credentials-%s' "$p8"
+      return
+    fi
+  fi
+  printf 'Claude Code-credentials'
+}
+
+probe_keychain_status() {
+  local svc="$1"
+  if ! have security; then
+    printf 'unavailable'
+    return
+  fi
+  # Without -w so macOS never prints the secret or prompts unnecessarily
+  security find-generic-password -s "$svc" >/dev/null 2>&1
+  local ec=$?
+  case "$ec" in
+    0)  printf 'present' ;;
+    44) printf 'absent' ;;
+    36) printf 'locked (interaction not allowed)' ;;
+    *)  printf 'absent' ;;
+  esac
+}
+
 json_get() {
-  # json_get <file> <dot.separated.key>
   [ -f "$1" ] || { printf ''; return; }
   if [ "$HAS_OSASCRIPT" -eq 1 ]; then
     osascript -l JavaScript - "$1" "$2" <<'EOF' 2>/dev/null || true
@@ -104,7 +154,6 @@ EOF
 }
 
 json_key_count() {
-  # json_key_count <file>
   [ -f "$1" ] || { printf ''; return; }
   if [ "$HAS_OSASCRIPT" -eq 1 ]; then
     osascript -l JavaScript - "$1" <<'EOF' 2>/dev/null || true
@@ -142,7 +191,7 @@ EOF
 
 clear_desktop_identity_fields() {
   local cfg_path="$1"
-  [ -f "$cfg_path" ] || return 0
+  [ -f "$cfg_path" ] && [ ! -L "$cfg_path" ] || return 0
   if [ "$HAS_OSASCRIPT" -eq 1 ]; then
     osascript -l JavaScript - "$cfg_path" <<'EOF' >/dev/null 2>&1
 ObjC.import('Foundation');
@@ -184,8 +233,8 @@ EOF
     return $?
   elif [ -n "$PY" ]; then
     "$PY" - "$cfg_path" <<'EOF' >/dev/null 2>&1
-import json, re, sys
-p = sys.argv[1]
+import json, os, re, sys, tempfile
+p = os.path.abspath(sys.argv[1])
 uuid_re = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 with open(p, encoding="utf-8-sig") as f:
     cfg = json.load(f)
@@ -199,15 +248,26 @@ if isinstance(prefs, dict):
         for k in list(ep.keys()):
             if uuid_re.search(k) or k in ("dframe-code-sections", "epitaxy-serene-whistle-decided", "epitaxy-split-suggestion"):
                 ep.pop(k, None)
-with open(p, "w", encoding="utf-8") as f:
-    json.dump(cfg, f, ensure_ascii=False, indent=2)
-    f.write("\n")
+d = os.path.dirname(p)
+fd, tmp = tempfile.mkstemp(prefix=".aegis-tmp-", dir=d)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as tf:
+        json.dump(cfg, tf, ensure_ascii=False, indent=2)
+        tf.write("\n")
+        tf.flush()
+        os.fsync(tf.fileno())
+    os.replace(tmp, p)
+except Exception:
+    try: os.unlink(tmp)
+    except OSError: pass
+    raise
 EOF
     return $?
   elif have node; then
     node - "$cfg_path" <<'EOF' >/dev/null 2>&1
 const fs = require('fs');
-const p = process.argv[2];
+const path = require('path');
+const p = path.resolve(process.argv[2]);
 const uuidRe = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
 let text = fs.readFileSync(p, 'utf8');
 if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
@@ -215,26 +275,52 @@ const cfg = JSON.parse(text);
 if (cfg && typeof cfg === 'object' && cfg.preferences && typeof cfg.preferences === 'object' && !Array.isArray(cfg.preferences)) {
   const prefs = cfg.preferences;
   for (const k of Object.keys(prefs)) {
-    if (k === 'remoteToolsDeviceName' || k.endsWith('ByAccount') || uuidRe.test(k)) {
-      delete prefs[k];
-    }
+    if (k === 'remoteToolsDeviceName' || k.endsWith('ByAccount') || uuidRe.test(k)) delete prefs[k];
   }
   const ep = prefs.epitaxyPrefs;
   if (ep && typeof ep === 'object' && !Array.isArray(ep)) {
     const drop = new Set(['dframe-code-sections', 'epitaxy-serene-whistle-decided', 'epitaxy-split-suggestion']);
     for (const k of Object.keys(ep)) {
-      if (uuidRe.test(k) || drop.has(k)) {
-        delete ep[k];
-      }
+      if (uuidRe.test(k) || drop.has(k)) delete ep[k];
     }
   }
 }
-fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+const tmp = path.join(path.dirname(p), `.aegis-tmp-${process.pid}-${Date.now()}`);
+fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+fs.renameSync(tmp, p);
 EOF
     return $?
   fi
   echo "Could not edit $cfg_path (no osascript, python, or node available)"
   return 1
+}
+
+scan_third_party_claude_credentials() {
+  # Read-only scan (Section 2.2): prints file paths only, never prints secret values
+  local roots=(
+    "$HOME_DIR/.config/opencode"
+    "$HOME_DIR/.opencode"
+    "$HOME_DIR/.config/openclaw"
+    "$HOME_DIR/.cline"
+    "$HOME_DIR/.continue"
+    "$HOME_DIR/.roo"
+    "$HOME_DIR/.config/goose"
+    "$HOME_DIR/.aider.conf.yml"
+    "$HOME_DIR/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev"
+    "$HOME_DIR/Library/Application Support/Cursor/User/globalStorage/saoudrizwan.claude-dev"
+  )
+  local pat='anthropic.{0,80}(oauth|refresh[_-]?token|access[_-]?token|api[_-]?key)|(oauth|refresh[_-]?token|access[_-]?token).{0,80}anthropic'
+  local r
+  for r in "${roots[@]}"; do
+    [ -e "$r" ] && [ ! -L "$r" ] || continue
+    if [ -f "$r" ]; then
+      if [ "$(wc -c < "$r" 2>/dev/null || echo 0)" -le 4194304 ]; then
+        grep -Eil "$pat" "$r" 2>/dev/null || true
+      fi
+    elif [ -d "$r" ]; then
+      find "$r" -maxdepth 3 -type f ! -type l -size -4096k -exec grep -Eil "$pat" {} + 2>/dev/null || true
+    fi
+  done
 }
 
 prefix() {
@@ -270,6 +356,12 @@ show_markers() {
   if [ -f "$CLAUDE_HOME/policy-limits.json.stamp.json" ]; then
     printf '  policy stamp  : %s\n' "$(prefix "$(json_get "$CLAUDE_HOME/policy-limits.json.stamp.json" identity)")"
   fi
+  local kc_svc
+  kc_svc="$(claude_keychain_service)"
+  printf '  Keychain cred : %s (%s)\n' "$(probe_keychain_status "$kc_svc")" "$kc_svc"
+  if [ -n "$CUSTOM_CLAUDE_DIR" ] && [ "$kc_svc" != "Claude Code-credentials" ]; then
+    printf '  Keychain (def): %s (Claude Code-credentials)\n' "$(probe_keychain_status "Claude Code-credentials")"
+  fi
   if [ -f "$APPSUP/ant-did" ]; then
     printf '  ant-did       : %s\n' "$(prefix "$(cat "$APPSUP/ant-did" 2>/dev/null)")"
   else
@@ -298,7 +390,6 @@ TARGETS=()
 add_target() {
   local p="$1"
   [ -e "$p" ] || return 0
-  # safety: only ever touch paths under $HOME or the per-user temp dir
   case "$p" in
     "$HOME_DIR"/*) : ;;
     "$TMP_ROOT"/*|/tmp/*) : ;;
@@ -313,7 +404,7 @@ add_target() {
   TARGETS+=("$p")
 }
 
-# CLI (~/.claude): identity, telemetry, policy stamps and caches (not chats or project memory)
+# CLI (~/.claude or $CLAUDE_CONFIG_DIR): identity, telemetry, policy stamps and caches
 for n in \
   ".claude.json" ".credentials.json" ".last-cleanup" \
   "backups" "cache" "ide" "session-env" "telemetry" "shell-snapshots" "statsig" "debug" \
@@ -368,7 +459,7 @@ add_target "$HOME_DIR/Library/Caches/claude-cli-nodejs"
 add_target "$HOME_DIR/Library/Caches/Claude"
 for d in "$HOME_DIR"/Library/Caches/com.anthropic.claude*; do add_target "$d"; done
 
-# temp claude directories (cache-break-state-*.json and per-session scratch state)
+# temp claude directories
 for base in "$TMP_ROOT/claude" "/tmp/claude"; do
   if [ -d "$base" ]; then
     add_target "$base"
@@ -419,12 +510,27 @@ for k in "${KEPT[@]}"; do
 done
 [ "$kept_any" -eq 0 ] && echo "  none found"
 
+TP_HITS=()
+while IFS= read -r tp_line; do
+  [ -n "$tp_line" ] && TP_HITS+=("$tp_line")
+done <<EOF
+$(scan_third_party_claude_credentials)
+EOF
+
+if [ "${#TP_HITS[@]}" -gt 0 ]; then
+  echo
+  echo "WARNING — Anthropic OAuth/API traces found in third-party AI tools (not deleted automatically):"
+  for hit in "${TP_HITS[@]}"; do
+    printf '  [review] %s\n' "$hit"
+  done
+fi
+
 echo
 echo "Also left in place:"
 echo "  Claude.app (the app itself)"
-echo "  macOS locale, timezone, public IP"
+echo "  macOS locale, timezone, public IP (run aegis-claude.command for TZ/network guard)"
 echo "  Safari/Chrome cookies for claude.ai"
-echo "  claude_desktop_config.json will be edited, not deleted"
+echo "  claude_desktop_config.json will be edited atomically, not deleted"
 echo
 echo "Login and device IDs are removed. Local chat transcripts and project memory stay on disk."
 
@@ -449,7 +555,6 @@ echo
 echo "Stopping Claude..."
 osascript -e 'tell application "Claude" to quit' >/dev/null 2>&1 || true
 sleep 1
-# node CLI and any leftover app processes
 pkill -f 'Claude.app/Contents/MacOS/Claude' 2>/dev/null || true
 pkill -f '@anthropic-ai/claude' 2>/dev/null || true
 pkill -f 'claude-code' 2>/dev/null || true
@@ -476,7 +581,6 @@ if [ "${#TARGETS[@]}" -gt 0 ]; then
   done
 fi
 
-# retry once for anything still locked
 if [ "${#FAILED[@]}" -gt 0 ]; then
   sleep 1
   RETRY=("${FAILED[@]}")
@@ -486,7 +590,7 @@ if [ "${#FAILED[@]}" -gt 0 ]; then
   done
 fi
 
-# ---- edit claude_desktop_config.json (strip device & account fields) -------
+# ---- edit claude_desktop_config.json atomically ----------------------------
 
 CFG="$APPSUP/claude_desktop_config.json"
 if [ -f "$CFG" ]; then
@@ -494,10 +598,14 @@ if [ -f "$CFG" ]; then
   clear_desktop_identity_fields "$CFG" || FAILED+=("$CFG")
 fi
 
-# ---- Keychain login item (best effort) -------------------------------------
+# ---- Keychain login item (default + hashed CLAUDE_CONFIG_DIR service) ------
 
 if have security; then
-  security delete-generic-password -s "Claude Code-credentials" >/dev/null 2>&1 || true
+  KC_PRIMARY="$(claude_keychain_service)"
+  security delete-generic-password -s "$KC_PRIMARY" >/dev/null 2>&1 || true
+  if [ "$KC_PRIMARY" != "Claude Code-credentials" ]; then
+    security delete-generic-password -s "Claude Code-credentials" >/dev/null 2>&1 || true
+  fi
   security delete-generic-password -l "Claude Code" >/dev/null 2>&1 || true
 fi
 
