@@ -140,6 +140,79 @@ function Find-AegisClaudeDesktop {
     }
 }
 
+function Find-AegisChromiumBrowser {
+    $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+    $candidates = @(
+        @{ Name = 'Chrome';  Path = (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe') },
+        @{ Name = 'Chrome';  Path = $(if ($pf86) { Join-Path $pf86 'Google\Chrome\Application\chrome.exe' } else { '' }) },
+        @{ Name = 'Chrome';  Path = (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe') },
+        @{ Name = 'Brave';   Path = (Join-Path $env:ProgramFiles 'BraveSoftware\Brave-Browser\Application\brave.exe') },
+        @{ Name = 'Brave';   Path = $(if ($pf86) { Join-Path $pf86 'BraveSoftware\Brave-Browser\Application\brave.exe' } else { '' }) },
+        @{ Name = 'Brave';   Path = (Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\Application\brave.exe') },
+        @{ Name = 'Edge';    Path = $(if ($pf86) { Join-Path $pf86 'Microsoft\Edge\Application\msedge.exe' } else { '' }) },
+        @{ Name = 'Edge';    Path = (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe') },
+        @{ Name = 'Vivaldi'; Path = (Join-Path $env:LOCALAPPDATA 'Vivaldi\Application\vivaldi.exe') },
+        @{ Name = 'Vivaldi'; Path = (Join-Path $env:ProgramFiles 'Vivaldi\Application\vivaldi.exe') },
+        @{ Name = 'Yandex';  Path = (Join-Path $env:LOCALAPPDATA 'Yandex\YandexBrowser\Application\browser.exe') },
+        @{ Name = 'Yandex';  Path = $(if ($pf86) { Join-Path $pf86 'Yandex\YandexBrowser\Application\browser.exe' } else { '' }) }
+    )
+    foreach ($c in $candidates) {
+        $p = [string]$c.Path
+        if ([string]::IsNullOrWhiteSpace($p)) { continue }
+        if ((Test-Path -LiteralPath $p -PathType Leaf) -and -not (Test-AegisReparsePoint -Path $p)) {
+            return [PSCustomObject]@{
+                Found   = $true
+                Name    = [string]$c.Name
+                ExePath = $p
+            }
+        }
+    }
+    return [PSCustomObject]@{ Found = $false; Name = ''; ExePath = '' }
+}
+
+function New-AegisBrowserLauncherContent {
+    param(
+        $BrowserInfo,
+        [string]$ProfileDir,
+        [string]$Timezone,
+        [string]$Locale,
+        [ValidateSet('system', 'direct')]
+        [string]$NetworkPolicy,
+        $SysProxy
+    )
+    $langFlag = if ($Locale -like 'en_GB*') { 'en-GB' } else { 'en-US' }
+    $lines = New-Object System.Collections.Generic.List[string]
+    [void]$lines.Add('@rem aegis-browser-launcher-v1')
+    [void]$lines.Add('@echo off')
+    [void]$lines.Add('setlocal')
+    [void]$lines.Add(('set "TZ={0}"' -f $Timezone))
+    [void]$lines.Add(('set "LANG={0}"' -f $Locale))
+    [void]$lines.Add(('set "LC_ALL={0}"' -f $Locale))
+    [void]$lines.Add(('set "LC_MESSAGES={0}"' -f $Locale))
+    [void]$lines.Add('set "AEGIS_RUNTIME_PROFILE=1"')
+    [void]$lines.Add(('set "PROFILE_DIR={0}"' -f $ProfileDir))
+    [void]$lines.Add('if not exist "%PROFILE_DIR%" mkdir "%PROFILE_DIR%" >nul 2>&1')
+    [void]$lines.Add('set "TARGET_URL=https://claude.ai"')
+    [void]$lines.Add('if not "%~1"=="" set "TARGET_URL=%~1"')
+
+    $flags = '--user-data-dir="%PROFILE_DIR%" --no-first-run --no-default-browser-check --lang=' + $langFlag + ' --force-webrtc-ip-handling-policy=disable_non_proxied_udp --enforce-webrtc-ip-permission-check'
+    if ($NetworkPolicy -eq 'direct') {
+        [void]$lines.Add('set HTTP_PROXY=')
+        [void]$lines.Add('set HTTPS_PROXY=')
+        [void]$lines.Add('set ALL_PROXY=')
+    } else {
+        if ($null -ne $SysProxy -and $SysProxy.Configured -and -not [string]::IsNullOrWhiteSpace($SysProxy.Https)) {
+            [void]$lines.Add(('set "HTTP_PROXY={0}"' -f $SysProxy.Http))
+            [void]$lines.Add(('set "HTTPS_PROXY={0}"' -f $SysProxy.Https))
+            $flags = "$flags --proxy-server=`"$($SysProxy.Https)`" --proxy-bypass-list=`"127.0.0.1;localhost;::1`""
+        }
+    }
+
+    [void]$lines.Add(('start "" "{0}" {1} "%TARGET_URL%"' -f $BrowserInfo.ExePath, $flags))
+    [void]$lines.Add('endlocal')
+    return (($lines -join "`r`n") + "`r`n")
+}
+
 function New-AegisCliWrapperContent {
     param(
         [string]$TargetName,
@@ -371,6 +444,7 @@ function Get-AegisRuntimeProfileStatus {
     $binDir = Join-Path $runtimeDir 'bin'
     $profilePath = Join-Path $runtimeDir 'profile.json'
     $desktopLauncher = Join-Path $runtimeDir 'Launch-ClaudeDesktop.cmd'
+    $browserLauncher = Join-Path $runtimeDir 'Launch-ClaudeBrowser.cmd'
 
     $parsed = Read-AegisSafeJson -Path $profilePath
     $regKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
@@ -394,6 +468,7 @@ function Get-AegisRuntimeProfileStatus {
             NetworkPolicy     = ''
             NetworkVerified   = $false
             DesktopLauncher   = $(if (Test-Path -LiteralPath $desktopLauncher -PathType Leaf) { $desktopLauncher } else { '' })
+            BrowserLauncher   = $(if (Test-Path -LiteralPath $browserLauncher -PathType Leaf) { $browserLauncher } else { '' })
             Targets           = @()
         }
     }
@@ -409,6 +484,7 @@ function Get-AegisRuntimeProfileStatus {
         NetworkPolicy     = [string](Get-AegisProp $d 'network_policy' 'direct')
         NetworkVerified   = [bool](Get-AegisProp $d 'network_verified' $false)
         DesktopLauncher   = $(if (Test-Path -LiteralPath $desktopLauncher -PathType Leaf) { $desktopLauncher } else { '' })
+        BrowserLauncher   = $(if (Test-Path -LiteralPath $browserLauncher -PathType Leaf) { $browserLauncher } else { '' })
         Targets           = $targets
     }
 }
@@ -417,7 +493,8 @@ function Install-AegisRuntimeProfile {
     param(
         $NetworkReport,
         $BackupSession,
-        [bool]$CreateDesktopShortcut = $false
+        [bool]$CreateDesktopShortcut = $false,
+        [bool]$CreateBrowserShortcut = $false
     )
     $sysProxy = Get-AegisSystemProxy
     $tz = if (Test-ValidIanaTimezone -Tz $NetworkReport.RecommendedTimezone) { $NetworkReport.RecommendedTimezone } else { 'UTC' }
@@ -479,6 +556,38 @@ function Install-AegisRuntimeProfile {
         }
     }
 
+    $browserInfo = Find-AegisChromiumBrowser
+    $browserLauncherPath = ''
+    $browserShortcutCreated = ''
+    if ($browserInfo.Found) {
+        $browserLauncherPath = Join-Path $runtimeDir 'Launch-ClaudeBrowser.cmd'
+        $browserProfileDir = Join-Path (Get-AegisHome) 'browser-profile'
+        if ($null -ne $BackupSession) {
+            [void](Backup-AegisFile -Session $BackupSession -Path $browserLauncherPath)
+        }
+        $brContent = New-AegisBrowserLauncherContent -BrowserInfo $browserInfo -ProfileDir $browserProfileDir -Timezone $tz -Locale $locale -NetworkPolicy $policy -SysProxy $sysProxy
+        Write-AegisTextAtomic -Path $browserLauncherPath -Content $brContent
+
+        if ($CreateBrowserShortcut) {
+            try {
+                $desktopFolder = [Environment]::GetFolderPath('Desktop')
+                if (-not [string]::IsNullOrWhiteSpace($desktopFolder) -and (Test-Path -LiteralPath $desktopFolder)) {
+                    $brLnkPath = Join-Path $desktopFolder 'Claude Web (Aegis Browser).lnk'
+                    $wsh = New-Object -ComObject WScript.Shell
+                    $sc = $wsh.CreateShortcut($brLnkPath)
+                    $sc.TargetPath = "$env:SystemRoot\System32\cmd.exe"
+                    $sc.Arguments = "/c `"$browserLauncherPath`""
+                    $sc.WindowStyle = 7
+                    $sc.IconLocation = "$($browserInfo.ExePath),0"
+                    $sc.Description = 'Clean isolated browser for claude.ai with Aegis timezone & WebRTC UDP guard'
+                    $sc.Save()
+                    $browserShortcutCreated = $brLnkPath
+                }
+            } catch {
+            }
+        }
+    }
+
     $pathChanged = $false
     if ($writtenTargets.Count -gt 0) {
         $pathChanged = Install-AegisUserPath -BinDir $binDir -BackupSession $BackupSession
@@ -503,20 +612,25 @@ function Install-AegisRuntimeProfile {
             display    = $sysProxy.Display
         }
         desktop_launcher = $desktopLauncherPath
+        browser_launcher = $browserLauncherPath
         targets          = @($writtenTargets.ToArray())
     }
     Write-AegisTextAtomic -Path $profilePath -Content (($profileObj | ConvertTo-Json -Depth 12) + "`r`n")
 
     return [PSCustomObject]@{
-        ProfilePath     = $profilePath
-        Timezone        = $tz
-        Locale          = $locale
-        NetworkPolicy   = $policy
-        TargetsWritten  = @($writtenTargets.ToArray())
-        PathUpdated     = $pathChanged
+        ProfilePath      = $profilePath
+        Timezone         = $tz
+        Locale           = $locale
+        NetworkPolicy    = $policy
+        TargetsWritten   = @($writtenTargets.ToArray())
+        PathUpdated      = $pathChanged
         DesktopInstalled = $desktopInfo.Installed
-        DesktopLauncher = $desktopLauncherPath
-        DesktopShortcut = $shortcutCreated
+        DesktopLauncher  = $desktopLauncherPath
+        DesktopShortcut  = $shortcutCreated
+        BrowserFound     = $browserInfo.Found
+        BrowserName      = $browserInfo.Name
+        BrowserLauncher  = $browserLauncherPath
+        BrowserShortcut  = $browserShortcutCreated
     }
 }
 
@@ -538,4 +652,28 @@ function Start-AegisProtectedDesktop {
     Write-AegisTextAtomic -Path $tempLauncher -Content $content
     Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList @('/c', "`"$tempLauncher`"") -WindowStyle Hidden
     return [PSCustomObject]@{ Ok = $true; Mode = 'adhoc_launcher'; Path = $tempLauncher }
+}
+
+function Start-AegisProtectedBrowser {
+    param([string]$Url = 'https://claude.ai')
+    $browserInfo = Find-AegisChromiumBrowser
+    if (-not $browserInfo.Found) {
+        return [PSCustomObject]@{ Ok = $false; Browser = ''; Path = '' }
+    }
+
+    $status = Get-AegisRuntimeProfileStatus
+    $launcherPath = $status.BrowserLauncher
+    if ([string]::IsNullOrWhiteSpace($launcherPath) -or -not (Test-Path -LiteralPath $launcherPath -PathType Leaf)) {
+        $sysProxy = Get-AegisSystemProxy
+        $tz = if (-not [string]::IsNullOrWhiteSpace($status.Timezone)) { $status.Timezone } else { 'UTC' }
+        $loc = if (-not [string]::IsNullOrWhiteSpace($status.Locale)) { $status.Locale } else { 'en_US.UTF-8' }
+        $pol = if ($status.NetworkPolicy -in @('system', 'direct')) { $status.NetworkPolicy } elseif ($sysProxy.Configured) { 'system' } else { 'direct' }
+        $launcherPath = Join-Path (Get-AegisHome) 'runtime\Launch-ClaudeBrowser.cmd'
+        $profDir = Join-Path (Get-AegisHome) 'browser-profile'
+        $content = New-AegisBrowserLauncherContent -BrowserInfo $browserInfo -ProfileDir $profDir -Timezone $tz -Locale $loc -NetworkPolicy $pol -SysProxy $sysProxy
+        Write-AegisTextAtomic -Path $launcherPath -Content $content
+    }
+
+    Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList @('/c', "`"$launcherPath`" `"$Url`"") -WindowStyle Hidden
+    return [PSCustomObject]@{ Ok = $true; Browser = $browserInfo.Name; Path = $launcherPath }
 }

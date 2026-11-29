@@ -250,7 +250,32 @@ update_shell_profile_managed_block() {
   printf '%s' "$rc_path"
 }
 
+discover_macos_browser() {
+  # Returns "<Name>|<ExecutablePath>" for installed Chromium-based browsers on macOS
+  local base app name rel
+  for base in "/Applications" "$HOME_DIR/Applications"; do
+    for spec in \
+      "Chrome|Google Chrome.app/Contents/MacOS/Google Chrome" \
+      "Brave|Brave Browser.app/Contents/MacOS/Brave Browser" \
+      "Edge|Microsoft Edge.app/Contents/MacOS/Microsoft Edge" \
+      "Vivaldi|Vivaldi.app/Contents/MacOS/Vivaldi" \
+      "Chromium|Chromium.app/Contents/MacOS/Chromium" \
+      "Arc|Arc.app/Contents/MacOS/Arc"; do
+      name="${spec%%|*}"
+      rel="${spec#*|}"
+      app="$base/$rel"
+      if [ -f "$app" ] && [ -x "$app" ] && [ ! -L "$app" ]; then
+        printf '%s|%s' "$name" "$app"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
 install_macos_runtime_profile() {
+  local make_desk_sc="${1:-0}"
+  local make_br_sc="${2:-0}"
   mkdir -p "$RUNTIME_BIN"
   local real_cli=""
   real_cli="$(discover_macos_target "claude" || true)"
@@ -266,14 +291,15 @@ install_macos_runtime_profile() {
     updated_rc="$(update_shell_profile_managed_block || true)"
   fi
 
+  local q_tz q_loc q_https
+  q_tz="$(sq_escape "$NET_TZ")"
+  q_loc="$(sq_escape "$NET_LOCALE")"
+  q_https="$(sq_escape "$SYS_PROXY_HTTPS")"
+
   local desk_launcher=""
   if [ -d "/Applications/Claude.app" ] || [ -d "$HOME_DIR/Applications/Claude.app" ]; then
     desk_launcher="$RUNTIME_DIR/Launch-ClaudeDesktop.command"
     backup_track_file "$desk_launcher"
-    local q_tz q_loc q_https
-    q_tz="$(sq_escape "$NET_TZ")"
-    q_loc="$(sq_escape "$NET_LOCALE")"
-    q_https="$(sq_escape "$SYS_PROXY_HTTPS")"
     {
       printf '#!/bin/sh\n'
       printf '# aegis-desktop-launcher-v1\n'
@@ -287,14 +313,51 @@ install_macos_runtime_profile() {
       fi
     } | write_atomic "$desk_launcher"
     chmod 0755 "$desk_launcher"
+
+    if [ "$make_desk_sc" -eq 1 ] && [ -d "$HOME_DIR/Desktop" ]; then
+      local mac_desk_sc="$HOME_DIR/Desktop/Claude (Aegis Protected).command"
+      cp -f "$desk_launcher" "$mac_desk_sc" 2>/dev/null && chmod 0755 "$mac_desk_sc" || true
+    fi
+  fi
+
+  local br_spec="" br_launcher=""
+  br_spec="$(discover_macos_browser || true)"
+  if [ -n "$br_spec" ]; then
+    local br_bin="${br_spec#*|}"
+    local q_br_bin q_prof_dir
+    q_br_bin="$(sq_escape "$br_bin")"
+    q_prof_dir="$(sq_escape "$AEGIS_HOME/browser-profile")"
+    br_launcher="$RUNTIME_DIR/Launch-ClaudeBrowser.command"
+    backup_track_file "$br_launcher"
+    {
+      printf '#!/bin/sh\n'
+      printf '# aegis-browser-launcher-v1\n'
+      printf "export TZ='%s'\n" "$q_tz"
+      printf "export LANG='%s'\n" "$q_loc"
+      printf "export LC_ALL='%s'\n" "$q_loc"
+      printf "mkdir -p '%s'\n" "$q_prof_dir"
+      printf 'TARGET_URL="${1:-https://claude.ai}"\n'
+      if [ "$NET_ROUTE" = "system" ] && [ "$SYS_PROXY_CFG" -eq 1 ] && [ -n "$SYS_PROXY_HTTPS" ]; then
+        printf "'%s' --user-data-dir='%s' --no-first-run --no-default-browser-check --lang=en-US --force-webrtc-ip-handling-policy=disable_non_proxied_udp --enforce-webrtc-ip-permission-check --proxy-server='%s' --proxy-bypass-list='localhost,127.0.0.1,::1' \"\$TARGET_URL\" >/dev/null 2>&1 &\n" "$q_br_bin" "$q_prof_dir" "$q_https"
+      else
+        printf "'%s' --user-data-dir='%s' --no-first-run --no-default-browser-check --lang=en-US --force-webrtc-ip-handling-policy=disable_non_proxied_udp --enforce-webrtc-ip-permission-check \"\$TARGET_URL\" >/dev/null 2>&1 &\n" "$q_br_bin" "$q_prof_dir"
+      fi
+    } | write_atomic "$br_launcher"
+    chmod 0755 "$br_launcher"
+
+    if [ "$make_br_sc" -eq 1 ] && [ -d "$HOME_DIR/Desktop" ]; then
+      local mac_br_sc="$HOME_DIR/Desktop/Claude Web (Aegis Browser).command"
+      cp -f "$br_launcher" "$mac_br_sc" 2>/dev/null && chmod 0755 "$mac_br_sc" || true
+    fi
   fi
 
   local prof="$RUNTIME_DIR/profile.json"
   backup_track_file "$prof"
-  local esc_cli esc_wrap esc_desk
+  local esc_cli esc_wrap esc_desk esc_br
   esc_cli="$(printf '%s' "$real_cli" | sed 's/\\/\\\\/g; s/"/\\"/g')"
   esc_wrap="$(printf '%s' "$written_cli" | sed 's/\\/\\\\/g; s/"/\\"/g')"
   esc_desk="$(printf '%s' "$desk_launcher" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  esc_br="$(printf '%s' "$br_launcher" | sed 's/\\/\\\\/g; s/"/\\"/g')"
   {
     printf '{\n'
     printf '  "version": 1,\n'
@@ -307,6 +370,7 @@ install_macos_runtime_profile() {
     printf '  "claude_dns": "system",\n'
     printf '  "shell_profile": "%s",\n' "$(printf '%s' "$updated_rc" | sed 's/\\/\\\\/g; s/"/\\"/g')"
     printf '  "desktop_launcher": "%s",\n' "$esc_desk"
+    printf '  "browser_launcher": "%s",\n' "$esc_br"
     if [ -n "$written_cli" ]; then
       printf '  "targets": [{"name": "claude", "executable": "%s", "wrapper": "%s"}]\n' "$esc_cli" "$esc_wrap"
     else

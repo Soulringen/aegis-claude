@@ -466,6 +466,11 @@ for base in "$TMP_ROOT/claude" "/tmp/claude"; do
   fi
 done
 
+# isolated Aegis browser profile (cookies & localStorage ajs_anonymous_id for claude.ai)
+AEGIS_HOME_DIR="${AEGIS_CLAUDE_HOME:-$HOME_DIR/.aegis-claude}"
+AEGIS_HOME_DIR="${AEGIS_HOME_DIR%/}"
+add_target "$AEGIS_HOME_DIR/browser-profile"
+
 # ---- kept (chats & project memory) -----------------------------------------
 
 KEPT=(
@@ -558,6 +563,7 @@ sleep 1
 pkill -f 'Claude.app/Contents/MacOS/Claude' 2>/dev/null || true
 pkill -f '@anthropic-ai/claude' 2>/dev/null || true
 pkill -f 'claude-code' 2>/dev/null || true
+pkill -f "$AEGIS_HOME_DIR/browser-profile" 2>/dev/null || true
 sleep 2
 
 # ---- delete ----------------------------------------------------------------

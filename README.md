@@ -54,10 +54,11 @@
 | Раздел меню | Что делает |
 | --- | --- |
 | **`[1]` Диагностика сети и утечек** | Бесключевая проверка доступности `api.anthropic.com` (0 токенов), сравнение `System` vs `Direct` прокси, двухфакторная сверка региона (ловит кривой split-routing в Clash / Hiddify / v2rayN), тесты утечек **IPv6**, **UDP/WebRTC (STUN)** и **DNS**, репутация IP/ASN (`ISP` vs `Datacenter`) и `HMAC-SHA256` контроль смены IP без записи сырого IP на диск. |
-| **`[2]` Защита среды (Runtime Guard)** | Создаёт обёртку `claude` в пользовательском `PATH` (`HKCU\Environment` на Windows; `~/.zshrc` / `~/.bash_profile` / `fish` на macOS, включая Homebrew и npm-симлинки) и защищённый лаунчер для **Claude Desktop**: подменяет `TZ` и `LANG` под страну вашего VPN, гасит фоновую телеметрию CLI, блокирует утечку WebRTC UDP и чинит TLS / MCP / права конфигов. |
+| **`[2]` Защита среды и ярлыки** | Создаёт обёртку `claude` в пользовательском `PATH` (`HKCU\Environment` на Windows; `~/.zshrc` / `~/.bash_profile` / `fish` на macOS) и создаёт отдельные защищённые ярлыки Рабочего стола для **Claude Desktop** и **чистого браузера `Claude Web (Aegis Browser)`**: подменяет `TZ` и `LANG` под страну вашего VPN, гасит фоновую телеметрию CLI, блокирует утечку WebRTC UDP и чинит TLS / MCP / права конфигов. |
 | **`[3]` Запуск Claude Desktop под защитой** | Открывает `Claude.exe` / `Claude.app` с изолированным часовым поясом, локалью и флагом Chromium `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`. |
-| **`[4]` Сброс локальных ID Claude** | Стирает `machineID`, `userID`, `ant-did`, реестр `pk1:*`, соли телеметрии, `config.json.journal`, cookies и сохранённый вход (включая MSIX Microsoft Store на Windows и `Keychain` / `CLAUDE_CONFIG_DIR` на macOS). **Все чаты, сессии, MCP-серверы и `MEMORY.md` сохраняются.** |
-| **`[5]` Откат из бэкапа (Restore)** | Возвращает исходный `PATH` / `.zshrc` и файлы конфигураций по транзакционному манифесту с проверкой `SHA-256`. |
+| **`[4]` Чистый браузер для Claude (`claude.ai`)** | Открывает отдельное изолированное окно вашего Chrome / Brave / Edge со стерильным профилем (без куки и `ajs_anonymous_id` вашего личного браузера, с `TZ` вашего VPN и защитой WebRTC). Идеально для входа по ссылке OAuth и работы на `claude.ai`. |
+| **`[5]` Сброс локальных ID Claude** | Стирает `machineID`, `userID`, `ant-did`, реестр `pk1:*`, соли телеметрии, `config.json.journal`, cookies приложения **и профиль Aegis-браузера** (не трогая ваш личный браузер!). **Все чаты, сессии, MCP-серверы и `MEMORY.md` сохраняются.** |
+| **`[6]` Откат из бэкапа (Restore)** | Возвращает исходный `PATH` / `.zshrc` и файлы конфигураций по транзакционному манифесту с проверкой `SHA-256`. |
 
 ### Запуск из командной строки (CLI / Автоматизация)
 
@@ -120,10 +121,11 @@ Runs out-of-the-box on stock macOS (Bash 3.2 + built-in JXA & Perl) — **never 
 | Menu Option | Details |
 | --- | --- |
 | **`[1]` Network & Leak Diagnostic** | Keyless `api.anthropic.com` route check (0 tokens spent), `System` vs `Direct` proxy comparison, split-routing detection, **IPv6**, raw **RFC 5389 UDP STUN (WebRTC)**, and **DNS** leak probes, IP/ASN reputation (`ISP` vs `Datacenter`), and `HMAC-SHA256` egress stability (raw IP is never stored on disk). |
-| **`[2]` Runtime Guard (CLI & Desktop)** | Installs a process-scoped `claude` wrapper (`HKCU\Environment` on Windows; `~/.zshrc` / `~/.bash_profile` / `fish` on macOS, resolving Homebrew & npm symlinks) plus a protected **Claude Desktop** launcher matching your VPN's IANA `TZ` and `LANG`, disabling CLI telemetry, blocking non-proxied WebRTC UDP, and healing disabled TLS / insecure MCP configs. |
+| **`[2]` Runtime Guard & Shortcuts** | Installs a process-scoped `claude` wrapper (`HKCU\Environment` on Windows; `~/.zshrc` / `~/.bash_profile` / `fish` on macOS) plus Desktop shortcuts for **Claude Desktop** and **Clean Browser (`Claude Web (Aegis Browser)`)** matching your VPN's IANA `TZ` and `LANG`, disabling CLI telemetry, blocking non-proxied WebRTC UDP, and healing disabled TLS / insecure MCP configs. |
 | **`[3]` Protected Claude Desktop Launch** | Starts `Claude.exe` / `Claude.app` with isolated `TZ`/`LANG` and `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`. |
-| **`[4]` Reset Local Claude IDs** | Wipes `machineID`, `userID`, `ant-did`, `pk1:*` registry, telemetry salts, `config.json.journal`, cookies, and saved login (Squirrel & Microsoft Store MSIX on Windows; `Keychain` & `CLAUDE_CONFIG_DIR` on macOS). **Local chats, sessions, MCP servers, and `MEMORY.md` stay untouched.** |
-| **`[5]` Transactional Restore** | Rolls back user `PATH` / shell profile and config files verified by a `SHA-256` backup manifest. |
+| **`[4]` Clean Browser for Claude (`claude.ai`)** | Opens an isolated Chrome / Brave / Edge window with its own sterile profile (zero cookie or `ajs_anonymous_id` crossover from your personal browser, plus VPN `TZ` & WebRTC guard). |
+| **`[5]` Reset Local Claude IDs** | Wipes `machineID`, `userID`, `ant-did`, `pk1:*` registry, telemetry salts, `config.json.journal`, app cookies, **and the isolated Aegis browser profile** (leaving your personal browser untouched!). **Local chats, sessions, MCP servers, and `MEMORY.md` stay untouched.** |
+| **`[6]` Transactional Restore** | Rolls back user `PATH` / shell profile and config files verified by a `SHA-256` backup manifest. |
 
 ### Non-interactive CLI usage
 

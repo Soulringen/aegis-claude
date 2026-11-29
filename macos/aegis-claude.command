@@ -33,6 +33,9 @@ WITH_NETWORK=0
 ROUTE_PREF="auto"
 PROJECT_DIR=""
 REPAIR_TIME=0
+DESKTOP_SHORTCUT=0
+BROWSER_SHORTCUT=0
+BROWSER_URL="https://claude.ai"
 APPLY=0
 FORCE=0
 AS_JSON=0
@@ -50,7 +53,14 @@ while [ $# -gt 0 ]; do
       ;;
     --reset-identity) ACTION="reset" ;;
     --launch-desktop) ACTION="desktop" ;;
+    --launch-browser) ACTION="browser" ;;
+    --browser-url)
+      shift
+      BROWSER_URL="${1:-https://claude.ai}"
+      ;;
     --network) WITH_NETWORK=1 ;;
+    --desktop-shortcut) DESKTOP_SHORTCUT=1 ;;
+    --browser-shortcut) BROWSER_SHORTCUT=1 ;;
     --repair-time) REPAIR_TIME=1 ;;
     --route)
       shift
@@ -293,6 +303,10 @@ do_repair() {
 
   local do_apply="$APPLY"
   local do_ntp="$REPAIR_TIME"
+  local do_desk_sc="$DESKTOP_SHORTCUT"
+  local do_br_sc="$BROWSER_SHORTCUT"
+  local br_spec=""
+  br_spec="$(discover_macos_browser || true)"
 
   if [ "$interactive" -eq 1 ] && [ "$APPLY" -ne 1 ]; then
     printf '\n  %s? %s [Y/n]: %s' "$C_ACCENT_B" "$(tr_text "Применить защиту Runtime Profile и гигиену конфигов (с Backup)?" "Apply Runtime Profile & config hygiene (creates SHA-256 Backup)?")" "$C_RESET"
@@ -302,6 +316,14 @@ do_repair() {
       ""|y|Y|1) do_apply=1 ;;
       *) printf '  %s%s%s\n' "$C_MUTED" "$(tr_text "Отменено без изменений." "Canceled without changes.")" "$C_RESET"; return 0 ;;
     esac
+    if [ -n "$br_spec" ] && [ -d "$HOME_DIR/Desktop" ] && [ "$do_br_sc" -ne 1 ]; then
+      printf '  %s? %s [Y/n]: %s' "$C_ACCENT_B" "$(tr_text "Создать отдельный ярлык «Claude Web (Aegis Browser)» на Рабочем столе?" "Create a 'Claude Web (Aegis Browser)' launcher on your Desktop?")" "$C_RESET"
+      local br_ans="y"
+      read -r br_ans || br_ans="n"
+      case "$br_ans" in
+        ""|y|Y|1) do_br_sc=1 ;;
+      esac
+    fi
     if [ "$MACOS_NTP_STATE" = "off" ]; then
       printf '  %s? %s [y/N]: %s' "$C_ACCENT_B" "$(tr_text "Включить системную синхронизацию времени NTP (запрос пароля macOS)?" "Enable macOS Network Time sync (prompts for admin password)?")" "$C_RESET"
       local ntp_ans="n"
@@ -320,7 +342,7 @@ do_repair() {
   # Persist HMAC observation if we were in interactive mode (where APPLY started as 0)
   [ "$APPLY" -eq 1 ] || run_full_network_check 1
   backup_begin "runtime-guard"
-  install_macos_runtime_profile
+  install_macos_runtime_profile "$do_desk_sc" "$do_br_sc"
   local fixed_cnt
   fixed_cnt="$(repair_macos_configs)"
   backup_seal
@@ -334,6 +356,7 @@ do_repair() {
   ui_section "$(tr_text "Готово" "Protection Applied")"
   ui_badge ok "Backup ID" "$BACKUP_CUR_ID"
   ui_badge ok "Runtime Profile" "TZ=$NET_TZ · $NET_LOCALE · Policy=$NET_ROUTE"
+  [ "$do_br_sc" -eq 1 ] && ui_badge ok "Browser Shortcut" "$HOME_DIR/Desktop/Claude Web (Aegis Browser).command"
   [ "$fixed_cnt" -gt 0 ] && ui_badge ok "Configs Healed" "$fixed_cnt file(s) updated"
   return 0
 }
@@ -349,6 +372,27 @@ launch_protected_desktop_macos() {
     ui_badge err "Claude Desktop" "$(tr_text "Claude.app не найден в /Applications" "Claude.app not found in /Applications")"
     return 1
   fi
+}
+
+launch_protected_browser_macos() {
+  if [ -x "$RUNTIME_DIR/Launch-ClaudeBrowser.command" ]; then
+    "$RUNTIME_DIR/Launch-ClaudeBrowser.command" "$BROWSER_URL"
+    ui_badge ok "Aegis Browser" "$(tr_text "Открыт с чистыми куки/LocalStorage, TZ и защитой WebRTC UDP" "Opened with isolated cookies/LocalStorage, TZ & WebRTC UDP guard")"
+    printf '  %sℹ %s%s\n' "$C_MUTED" "$(tr_text "При сбросе ID [5] профиль этого браузера очищается автоматически, не трогая ваш личный браузер." "Running ID Reset [5] wipes this profile automatically without touching your personal browser.")" "$C_RESET"
+    return 0
+  fi
+  local br_spec=""
+  br_spec="$(discover_macos_browser || true)"
+  if [ -n "$br_spec" ]; then
+    local br_name="${br_spec%%|*}"
+    local br_bin="${br_spec#*|}"
+    mkdir -p "$AEGIS_HOME/browser-profile"
+    TZ="UTC" LANG="en_US.UTF-8" "$br_bin" --user-data-dir="$AEGIS_HOME/browser-profile" --no-first-run --no-default-browser-check --lang=en-US --force-webrtc-ip-handling-policy=disable_non_proxied_udp --enforce-webrtc-ip-permission-check "$BROWSER_URL" >/dev/null 2>&1 &
+    ui_badge ok "Aegis Browser ($br_name)" "$(tr_text "Открыт изолированный профиль для claude.ai" "Opened isolated profile for claude.ai")"
+    return 0
+  fi
+  ui_badge err "Aegis Browser" "$(tr_text "Не найден Chrome, Brave, Edge, Vivaldi или Arc в /Applications" "No Chromium browser (Chrome, Brave, Edge, Arc) found in /Applications")"
+  return 1
 }
 
 # ---- Non-interactive CLI Dispatch ------------------------------------------
@@ -381,6 +425,12 @@ case "$ACTION" in
     launch_protected_desktop_macos
     exit $?
     ;;
+  browser)
+    ui_header
+    printf '\n'
+    launch_protected_browser_macos
+    exit $?
+    ;;
 esac
 
 # ---- Interactive TUI Loop --------------------------------------------------
@@ -403,14 +453,15 @@ while true; do
 
   printf '\n  %s────────────────────────────────────────────────────────────────────%s\n' "$C_BORDER" "$C_RESET"
   M0="$(tr_text "Полная диагностика сети, утечек и среды" "Full Network, Leak & Environment Diagnostic")"
-  M1="$(tr_text "Включить защиту среды (Runtime Profile + Конфиги)" "Enable Runtime Guard (CLI + Desktop + Config Hygiene)")"
+  M1="$(tr_text "Включить защиту среды и ярлыки (Runtime Guard)" "Enable Runtime Guard & Create Shortcuts")"
   M2="$(tr_text "Запустить Claude Desktop в защищённом режиме" "Launch Claude Desktop (Protected Mode)")"
-  M3="$(tr_text "Сбросить локальные идентификаторы Claude" "Reset Local Claude Device Identifiers")"
-  M4="$(tr_text "Откатить изменения из бэкапа (Restore)" "Restore from Transactional Backup")"
-  M5="$(tr_text "Выход" "Exit")"
+  M3="$(tr_text "Открыть чистый изолированный браузер для Claude (claude.ai)" "Open Clean Isolated Browser for Claude (claude.ai)")"
+  M4="$(tr_text "Сбросить локальные ID Claude (+ профиль Aegis-браузера)" "Reset Local Claude IDs (+ Aegis Browser Profile)")"
+  M5="$(tr_text "Откатить изменения из бэкапа (Restore)" "Restore from Transactional Backup")"
+  M6="$(tr_text "Выход" "Exit")"
 
   idx=0
-  for label in "$M0" "$M1" "$M2" "$M3" "$M4" "$M5"; do
+  for label in "$M0" "$M1" "$M2" "$M3" "$M4" "$M5" "$M6"; do
     num=$((idx + 1))
     if [ "$idx" -eq "$SEL" ]; then
       printf '  %s❯ [%d] %s%s\n' "$C_ACCENT_B" "$num" "$label" "$C_RESET"
@@ -420,14 +471,14 @@ while true; do
     idx=$((idx + 1))
   done
   printf '  %s────────────────────────────────────────────────────────────────────%s\n' "$C_BORDER" "$C_RESET"
-  printf '  %s%s%s\n' "$C_MUTED" "$(tr_text "[↑/↓] Навигация · [Enter] Выбор · [1..6] Быстро · [L] Рус/Eng · [Q] Выход" "[↑/↓] Navigate · [Enter] Select · [1..6] Quick · [L] Eng/Рус · [Q] Quit")" "$C_RESET"
+  printf '  %s%s%s\n' "$C_MUTED" "$(tr_text "[↑/↓] Навигация · [Enter] Выбор · [1..7] Быстро · [L] Рус/Eng · [Q] Выход" "[↑/↓] Navigate · [Enter] Select · [1..7] Quick · [L] Eng/Рус · [Q] Quit")" "$C_RESET"
 
   IFS= read -rsn1 key || exit 0
   if [ "$key" = "$ESC" ]; then
     IFS= read -rsn2 -t 1 rest || rest=""
     case "$rest" in
-      "[A") SEL=$(( (SEL + 5) % 6 )) ;;
-      "[B") SEL=$(( (SEL + 1) % 6 )) ;;
+      "[A") SEL=$(( (SEL + 6) % 7 )) ;;
+      "[B") SEL=$(( (SEL + 1) % 7 )) ;;
     esac
     continue
   fi
@@ -440,7 +491,8 @@ while true; do
     3) action_pick=2 ;;
     4) action_pick=3 ;;
     5) action_pick=4 ;;
-    6|q|Q) printf '\n'; exit 0 ;;
+    6) action_pick=5 ;;
+    7|q|Q) printf '\n'; exit 0 ;;
     l|L) toggle_lang; continue ;;
   esac
 
@@ -467,12 +519,20 @@ while true; do
       ;;
     3)
       SEL=3; clear 2>/dev/null || true
-      bash "$SCRIPT_DIR/reset-claude-identity.command"
+      ui_header
+      printf '\n'
+      launch_protected_browser_macos || true
       printf '\n  %s%s%s' "$C_MUTED" "$(tr_text "Нажмите Enter для возврата в меню..." "Press Enter to return to menu...")" "$C_RESET"
       read -r _ || true
       ;;
     4)
       SEL=4; clear 2>/dev/null || true
+      bash "$SCRIPT_DIR/reset-claude-identity.command"
+      printf '\n  %s%s%s' "$C_MUTED" "$(tr_text "Нажмите Enter для возврата в меню..." "Press Enter to return to menu...")" "$C_RESET"
+      read -r _ || true
+      ;;
+    5)
+      SEL=5; clear 2>/dev/null || true
       ui_header "$(tr_text "Откат изменений из транзакционного бэкапа" "Restore from Transactional Backup")"
       printf '\n'
       if backup_restore "latest" 0 "$FORCE"; then
@@ -485,7 +545,7 @@ while true; do
       printf '\n  %s%s%s' "$C_MUTED" "$(tr_text "Нажмите Enter для возврата в меню..." "Press Enter to return to menu...")" "$C_RESET"
       read -r _ || true
       ;;
-    5)
+    6)
       printf '\n'
       exit 0
       ;;

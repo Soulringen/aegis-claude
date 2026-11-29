@@ -25,11 +25,14 @@ param(
     [string]$Restore = '',
     [switch]$ResetIdentity,
     [switch]$LaunchDesktop,
+    [switch]$LaunchBrowser,
+    [string]$BrowserUrl = 'https://claude.ai',
     [switch]$Network,
     [ValidateSet('auto', 'system', 'direct')]
     [string]$Route = 'auto',
     [string]$Project = '',
     [switch]$DesktopShortcut,
+    [switch]$BrowserShortcut,
     [switch]$RepairTime,
     [switch]$Apply,
     [switch]$Force,
@@ -380,6 +383,7 @@ function Invoke-ActionRepair {
 
     $cliTargets = @(Find-AegisCliTargets -Names @('claude'))
     $deskInfo   = Find-AegisClaudeDesktop
+    $brInfo     = Find-AegisChromiumBrowser
     $cfgAudit   = Test-AegisClaudeConfigs -ProjectDir $Project
     $ntStatus   = Get-AegisNetworkTimeStatus -ObservedCountry $netRep.CountryCode
 
@@ -399,6 +403,13 @@ function Invoke-ActionRepair {
                 "Create protected Claude Desktop launcher (TZ=$($netRep.RecommendedTimezone) + WebRTC UDP block)"
         )
     }
+    if ($brInfo.Found) {
+        Write-AegisBadge -Status 'active' -Label "Clean Browser ($($brInfo.Name))" -Detail (
+            Select-Text `
+                "Изолированный профиль для claude.ai (чистые куки + TZ=$($netRep.RecommendedTimezone) + блок WebRTC UDP)" `
+                "Isolated profile for claude.ai (clean cookies + TZ=$($netRep.RecommendedTimezone) + WebRTC UDP block)"
+        )
+    }
     if (-not $cfgAudit.Healthy) {
         Write-AegisBadge -Status 'active' -Label 'Config Hygiene' -Detail (
             Select-Text 'Восстановить проверку TLS и безопасные HTTPS MCP в settings.json' 'Re-enable TLS verification & upgrade verified HTTPS MCP URLs'
@@ -411,6 +422,7 @@ function Invoke-ActionRepair {
     }
 
     $makeShortcut = [bool]$DesktopShortcut
+    $makeBrowserShortcut = [bool]$BrowserShortcut
     $fixNtp = [bool]$RepairTime
 
     if ($InteractiveMode -and -not $Apply) {
@@ -426,6 +438,12 @@ function Invoke-ActionRepair {
             $makeShortcut = Read-AegisConfirm `
                 -PromptRu 'Создать ярлык «Claude (Aegis Protected)» на Рабочем столе?' `
                 -PromptEn 'Create a "Claude (Aegis Protected)" shortcut on your Desktop?' `
+                -DefaultYes $true
+        }
+        if ($brInfo.Found -and -not $makeBrowserShortcut) {
+            $makeBrowserShortcut = Read-AegisConfirm `
+                -PromptRu "Создать отдельный ярлык «Claude Web (Aegis Browser)» ($($brInfo.Name)) для чистого входа в claude.ai?" `
+                -PromptEn "Create a separate 'Claude Web (Aegis Browser)' ($($brInfo.Name)) shortcut on your Desktop?" `
                 -DefaultYes $true
         }
         if (-not $ntStatus.NtpHealthy -and -not $ntStatus.PolicyBlocked) {
@@ -448,7 +466,7 @@ function Invoke-ActionRepair {
         [void](Get-AegisIPStability -RawIP $quickTrace.Ip -CountryCode $quickTrace.Loc -PersistObservation $true)
     }
 
-    $rtResult = Install-AegisRuntimeProfile -NetworkReport $netRep -BackupSession $session -CreateDesktopShortcut $makeShortcut
+    $rtResult = Install-AegisRuntimeProfile -NetworkReport $netRep -BackupSession $session -CreateDesktopShortcut $makeShortcut -CreateBrowserShortcut $makeBrowserShortcut
     $repairedConfigs = @(Repair-AegisClaudeConfigs -BackupSession $session -ProjectDir $Project)
 
     if ($fixNtp) {
@@ -468,6 +486,9 @@ function Invoke-ActionRepair {
     }
     if (-not [string]::IsNullOrWhiteSpace($rtResult.DesktopShortcut)) {
         Write-AegisBadge -Status 'ok' -Label 'Desktop Shortcut' -Detail $rtResult.DesktopShortcut
+    }
+    if (-not [string]::IsNullOrWhiteSpace($rtResult.BrowserShortcut)) {
+        Write-AegisBadge -Status 'ok' -Label 'Browser Shortcut' -Detail $rtResult.BrowserShortcut
     }
     if ($repairedConfigs.Count -gt 0) {
         Write-AegisBadge -Status 'ok' -Label 'Configs Healed' -Detail ($repairedConfigs -join ', ')
@@ -574,6 +595,29 @@ function Invoke-ActionLaunchDesktop {
     return 1
 }
 
+function Invoke-ActionLaunchBrowser {
+    Write-AegisHeader -Subtitle (Select-Text 'Чистый изолированный браузер для Claude' 'Clean Isolated Browser for Claude')
+    Write-Host ''
+    $res = Start-AegisProtectedBrowser -Url $BrowserUrl
+    if ($res.Ok) {
+        Write-AegisBadge -Status 'ok' -Label "Aegis Browser ($($res.Browser))" -Detail (
+            Select-Text `
+                "Открыт с изолированными куки/LocalStorage, TZ и защитой WebRTC UDP ($($res.Path))" `
+                "Launched with isolated cookies/LocalStorage, TZ & WebRTC UDP guard ($($res.Path))"
+        )
+        Write-AegisLine (
+            Select-Text `
+                '  ℹ Входите в claude.ai или вставляйте сюда ссылку OAuth из Claude. При сбросе ID [5] этот профиль очистится автоматически, не трогая ваш личный браузер.' `
+                '  ℹ Sign in to claude.ai or paste OAuth links here. Running ID Reset [5] wipes this profile automatically without touching your personal browser.'
+        ) 'muted'
+        return 0
+    }
+    Write-AegisBadge -Status 'err' -Label 'Aegis Browser' -Detail (
+        Select-Text 'На компьютере не найден Chrome, Edge, Brave, Vivaldi или Яндекс.Браузер.' 'No Chromium-based browser (Chrome, Edge, Brave, Vivaldi) found.'
+    )
+    return 1
+}
+
 # ---- Non-interactive CLI dispatch -------------------------------------------
 
 if ($Check) {
@@ -596,6 +640,10 @@ if ($LaunchDesktop) {
     $ec = [int](Invoke-ActionLaunchDesktop | Select-Object -Last 1)
     exit $ec
 }
+if ($LaunchBrowser) {
+    $ec = [int](Invoke-ActionLaunchBrowser | Select-Object -Last 1)
+    exit $ec
+}
 
 # ---- Interactive TUI Loop ---------------------------------------------------
 
@@ -611,8 +659,8 @@ while ($true) {
         [PSCustomObject]@{
             Id    = 'repair'
             Key   = '2'
-            Label = (Select-Text 'Включить защиту среды (Runtime Profile + Конфиги)' 'Enable Runtime Guard (CLI + Desktop + Config Hygiene)')
-            Hint  = (Select-Text 'Изолирует TZ, локаль, прокси и телеметрию под страну VPN с точкой отката Backup' 'Isolates TZ, locale, proxy & telemetry to match your VPN region with Backup rollback')
+            Label = (Select-Text 'Включить защиту среды и создать ярлыки (Runtime Guard)' 'Enable Runtime Guard & Create Shortcuts')
+            Hint  = (Select-Text 'Изолирует TZ/прокси для CLI, создаёт защищённые ярлыки Claude Desktop и чистого браузера' 'Isolates TZ/proxy for CLI and creates protected shortcuts for Claude Desktop & Web Browser')
         },
         [PSCustomObject]@{
             Id    = 'desktop'
@@ -621,20 +669,26 @@ while ($true) {
             Hint  = (Select-Text 'Открывает приложение с подменой часового пояса и блокировкой утечки WebRTC UDP' 'Starts Claude Desktop with masked timezone and WebRTC non-proxied UDP disabled')
         },
         [PSCustomObject]@{
-            Id    = 'reset'
+            Id    = 'browser'
             Key   = '4'
-            Label = (Select-Text 'Сбросить локальные идентификаторы устройства Claude' 'Reset Local Claude Device Identifiers')
-            Hint  = (Select-Text 'Удаляет machineID, ant-did, соли и сессию входа. Диалоги и MEMORY.md остаются!' 'Clears machineID, ant-did, telemetry salts & login. Local chats & MEMORY.md stay!')
+            Label = (Select-Text 'Открыть чистый изолированный браузер для Claude (claude.ai)' 'Open Clean Isolated Browser for Claude (claude.ai)')
+            Hint  = (Select-Text 'Отдельный профиль без куки и ajs_anonymous_id вашего личного браузера (очищается при сбросе ID)' 'Isolated profile free of personal browser cookies/ajs_anonymous_id (wiped on ID reset)')
+        },
+        [PSCustomObject]@{
+            Id    = 'reset'
+            Key   = '5'
+            Label = (Select-Text 'Сбросить локальные идентификаторы Claude (+ профиль Aegis-браузера)' 'Reset Local Claude Identifiers (+ Aegis Browser Profile)')
+            Hint  = (Select-Text 'Удаляет machineID, ant-did, соли и куки Aegis-браузера. Диалоги и MEMORY.md остаются!' 'Clears machineID, ant-did, salts & Aegis browser cookies. Local chats & MEMORY.md stay!')
         },
         [PSCustomObject]@{
             Id    = 'restore'
-            Key   = '5'
+            Key   = '6'
             Label = (Select-Text 'Откатить изменения из бэкапа (Restore)' 'Restore from Transactional Backup')
             Hint  = (Select-Text 'Возвращает исходный PATH, settings.json и удаляет обёртки по SHA-256 манифесту' 'Restores user PATH and config files verified by SHA-256 backup manifest')
         },
         [PSCustomObject]@{
             Id    = 'quit'
-            Key   = '6'
+            Key   = '7'
             Label = (Select-Text 'Выход' 'Exit')
             Hint  = ''
         }
@@ -663,13 +717,19 @@ while ($true) {
             [void](Invoke-ActionLaunchDesktop)
             Wait-AegisKey
         }
-        'reset' {
+        'browser' {
             $currentIndex = 3
+            try { Clear-Host } catch {}
+            [void](Invoke-ActionLaunchBrowser)
+            Wait-AegisKey
+        }
+        'reset' {
+            $currentIndex = 4
             try { Clear-Host } catch {}
             [void](Invoke-ActionResetIdentity)
         }
         'restore' {
-            $currentIndex = 4
+            $currentIndex = 5
             try { Clear-Host } catch {}
             [void](Invoke-ActionRestore -TargetId 'latest' -InteractiveMode $true)
             Wait-AegisKey

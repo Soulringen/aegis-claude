@@ -242,6 +242,10 @@ function Get-ClaudeProcesses {
         elseif ($cmd -match 'claude-code|@anthropic-ai\\claude' -and $exe -notlike '*\Cursor\*' -and $cmd -notlike '*\Cursor\*') {
             $match = $true
         }
+        elseif ($cmd -like '*\AegisClaude\browser-profile*' -or (-not [string]::IsNullOrWhiteSpace($env:AEGIS_CLAUDE_HOME) -and $cmd -like "*$($env:AEGIS_CLAUDE_HOME)\browser-profile*")) {
+            # Close only the isolated Aegis Claude browser instance, never personal Chrome/Edge windows
+            $match = $true
+        }
         if ($match) { [void]$hits.Add($proc) }
     }
     return @($hits.ToArray())
@@ -474,6 +478,14 @@ foreach ($root in @(
 }
 
 Add-CacheBreakTargets -List $raw -Dir (Join-Path $env:TEMP 'claude')
+
+# Isolated Aegis browser profile (cookies & localStorage ajs_anonymous_id for claude.ai)
+$aegisHomeDir = if (-not [string]::IsNullOrWhiteSpace($env:AEGIS_CLAUDE_HOME)) {
+    [System.IO.Path]::GetFullPath($env:AEGIS_CLAUDE_HOME)
+} else {
+    Join-Path $env:LOCALAPPDATA 'AegisClaude'
+}
+Add-UniquePath -List $raw -Path (Join-Path $aegisHomeDir 'browser-profile')
 
 Get-ChildItem -LiteralPath $env:USERPROFILE -Force -File -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -eq '.claude.json' -or $_.Name -like '.claude.json.*' } |

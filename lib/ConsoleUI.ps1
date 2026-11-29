@@ -370,8 +370,8 @@ function Read-AegisMenuChoice {
 
             Write-AegisLine ('  ' + [string]::new([char]0x2500, 68)) 'border'
             $footer = Select-Text `
-                '  [↑/↓] Навигация  ·  [Enter] Выбрать  ·  [1..6] Быстрый выбор  ·  [L] Рус/Eng  ·  [Q] Выход' `
-                '  [↑/↓] Navigate   ·  [Enter] Select   ·  [1..6] Quick key      ·  [L] Eng/Рус  ·  [Q] Quit'
+                '  [↑/↓] Навигация  ·  [Enter] Выбрать  ·  [1..7] Быстрый выбор  ·  [L] Рус/Eng  ·  [Q] Выход' `
+                '  [↑/↓] Navigate   ·  [Enter] Select   ·  [1..7] Quick key      ·  [L] Eng/Рус  ·  [Q] Quit'
             Write-AegisLine $footer 'muted'
 
             $keyInfo = [Console]::ReadKey($true)
