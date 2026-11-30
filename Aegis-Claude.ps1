@@ -96,7 +96,7 @@ function Show-AegisNetworkReport {
     if ($Net.RegionDisagreement) {
         Write-AegisBadge -Status 'warn' -Label (Select-Text 'Сверка региона' 'Region Consistency') -Detail (
             Select-Text `
-                "Расхождение маршрутов: Cloudflare=$($Net.CountryCode), GeoIP=$($Net.GeoCountry) (возможен кривой split-routing!)" `
+                "Расхождение маршрутов: Cloudflare=$($Net.CountryCode), GeoIP=$($Net.GeoCountry) (возможна ошибка раздельной маршрутизации split-routing)" `
                 "Route disagreement: Cloudflare=$($Net.CountryCode), GeoIP=$($Net.GeoCountry) (split-routing detected!)"
         )
     } else {
@@ -109,7 +109,7 @@ function Show-AegisNetworkReport {
     $asnSuffix = if (-not [string]::IsNullOrWhiteSpace($asnInfo)) { " · $asnInfo" } else { '' }
     if ($Net.IsTor -or $Net.IsAbuser) {
         Write-AegisBadge -Status 'err' -Label $repLabel -Detail (
-            (Select-Text 'Высокий риск бана (Tor / Abuse флаг)' 'High ban risk (Tor / Abuser flagged)') + $asnSuffix
+            (Select-Text 'Высокий риск блокировки (Tor / Abuse)' 'High ban risk (Tor / Abuser flagged)') + $asnSuffix
         )
     } elseif ($Net.IsDatacenter) {
         Write-AegisBadge -Status 'warn' -Label $repLabel -Detail (
@@ -602,12 +602,12 @@ function Invoke-ActionLaunchBrowser {
     if ($res.Ok) {
         Write-AegisBadge -Status 'ok' -Label "Aegis Browser ($($res.Browser))" -Detail (
             Select-Text `
-                "Открыт с изолированными куки/LocalStorage, TZ и защитой WebRTC UDP ($($res.Path))" `
+                "Открыт с изолированными cookies/LocalStorage, TZ и защитой WebRTC UDP ($($res.Path))" `
                 "Launched with isolated cookies/LocalStorage, TZ & WebRTC UDP guard ($($res.Path))"
         )
         Write-AegisLine (
             Select-Text `
-                '  ℹ Входите в claude.ai или вставляйте сюда ссылку OAuth из Claude. При сбросе ID [5] этот профиль очистится автоматически, не трогая ваш личный браузер.' `
+                '  ℹ Авторизуйтесь на claude.ai или откройте здесь ссылку OAuth из приложения Claude. При сбросе идентификаторов [5] этот профиль очищается автоматически, не затрагивая ваш основной браузер.' `
                 '  ℹ Sign in to claude.ai or paste OAuth links here. Running ID Reset [5] wipes this profile automatically without touching your personal browser.'
         ) 'muted'
         return 0

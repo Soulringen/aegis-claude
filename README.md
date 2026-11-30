@@ -1,6 +1,6 @@
 # Aegis Claude
 
-> **RU** — Консольный TUI-комбайн для **Windows и macOS**: диагностика маршрута к Anthropic и утечек VPN (IPv6, UDP WebRTC, DNS, репутация IP), процессная изоляция часового пояса/локали/прокси для Claude Desktop и Claude Code, гигиена конфигов и чистый сброс локальных ID (чаты и `MEMORY.md` остаются).
+> **RU** — Консольная утилита (TUI и CLI) для **Windows и macOS**: диагностика маршрута к Anthropic и утечек VPN (IPv6, UDP WebRTC, DNS, репутация IP), процессная изоляция часового пояса, локали и прокси для Claude Desktop и Claude Code, аудит конфигурации и сброс локальных идентификаторов с сохранением чатов и `MEMORY.md`.
 >
 > **EN** — Cross-platform (**Windows & macOS**) console TUI & CLI suite for Claude Desktop and Claude Code: Anthropic route & leak diagnostics (IPv6, UDP WebRTC, DNS, ASN), process-scoped timezone/locale/proxy isolation, config hygiene, and local device ID reset (chats & `MEMORY.md` stay).
 
@@ -14,7 +14,7 @@
 **🪟 Windows:** распакуйте и запустите `Aegis-Claude.bat` · **🍎 macOS:** `bash macos/aegis-claude.command`
 
 [![Telegram chat](https://img.shields.io/badge/Чат_—_обсуждаем_тут-Telegram-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/+7s28qgf7IWliMDdi)
-[![Telegram channel](https://img.shields.io/badge/Ресеты_Claude_и_Codex-Telegram-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/my_ai_mayak)
+[![Telegram channel](https://img.shields.io/badge/Обновления_лимитов_Claude_и_Codex-Telegram-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/my_ai_mayak)
 
 </div>
 
@@ -22,7 +22,7 @@
 
 ## Русский
 
-Одного сброса `machineID` и `ant-did` недостаточно, если VPN пропускает домашний IP через **IPv6** или **UDP/WebRTC**, Node.js/Electron считывает системный часовой пояс (`Europe/Moscow`), а выходной IP принадлежит «грязному» дата-центру.
+Одного сброса `machineID` и `ant-did` недостаточно, если VPN пропускает реальный IP-адрес через **IPv6** или **UDP/WebRTC**, Node.js/Electron считывает системный часовой пояс (`Europe/Moscow`), а выходной IP принадлежит подсети дата-центра с низкой репутацией.
 
 **Aegis Claude v2.0** объединяет сброс идентификаторов и защиту среды для **Windows 10/11** и **macOS (Apple Silicon & Intel)** без внешних зависимостей, без `.exe`-установщиков и без изменения региональных настроек самой ОС.
 
@@ -53,12 +53,12 @@
 
 | Раздел меню | Что делает |
 | --- | --- |
-| **`[1]` Диагностика сети и утечек** | Бесключевая проверка доступности `api.anthropic.com` (0 токенов), сравнение `System` vs `Direct` прокси, двухфакторная сверка региона (ловит кривой split-routing в Clash / Hiddify / v2rayN), тесты утечек **IPv6**, **UDP/WebRTC (STUN)** и **DNS**, репутация IP/ASN (`ISP` vs `Datacenter`) и `HMAC-SHA256` контроль смены IP без записи сырого IP на диск. |
-| **`[2]` Защита среды и ярлыки** | Создаёт обёртку `claude` в пользовательском `PATH` (`HKCU\Environment` на Windows; `~/.zshrc` / `~/.bash_profile` / `fish` на macOS) и создаёт отдельные защищённые ярлыки Рабочего стола для **Claude Desktop** и **чистого браузера `Claude Web (Aegis Browser)`**: подменяет `TZ` и `LANG` под страну вашего VPN, гасит фоновую телеметрию CLI, блокирует утечку WebRTC UDP и чинит TLS / MCP / права конфигов. |
-| **`[3]` Запуск Claude Desktop под защитой** | Открывает `Claude.exe` / `Claude.app` с изолированным часовым поясом, локалью и флагом Chromium `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`. |
-| **`[4]` Чистый браузер для Claude (`claude.ai`)** | Открывает отдельное изолированное окно вашего Chrome / Brave / Edge со стерильным профилем (без куки и `ajs_anonymous_id` вашего личного браузера, с `TZ` вашего VPN и защитой WebRTC). Идеально для входа по ссылке OAuth и работы на `claude.ai`. |
-| **`[5]` Сброс локальных ID Claude** | Стирает `machineID`, `userID`, `ant-did`, реестр `pk1:*`, соли телеметрии, `config.json.journal`, cookies приложения **и профиль Aegis-браузера** (не трогая ваш личный браузер!). **Все чаты, сессии, MCP-серверы и `MEMORY.md` сохраняются.** |
-| **`[6]` Откат из бэкапа (Restore)** | Возвращает исходный `PATH` / `.zshrc` и файлы конфигураций по транзакционному манифесту с проверкой `SHA-256`. |
+| **`[1]` Диагностика сети и утечек** | Бесключевая проверка доступности `api.anthropic.com` (0 токенов), сравнение системного и прямого маршрутов прокси, двухфакторная сверка региона (выявляет ошибки раздельной маршрутизации split-routing в Clash / Hiddify / v2rayN), тесты утечек **IPv6**, **UDP/WebRTC (STUN)** и **DNS**, репутация IP/ASN (`ISP` vs `Datacenter`) и `HMAC-SHA256` контроль смены маршрута без записи реального IP-адреса на диск. |
+| **`[2]` Защита среды и ярлыки** | Создаёт обёртку `claude` в пользовательском `PATH` (`HKCU\Environment` на Windows; `~/.zshrc` / `~/.bash_profile` / `fish` на macOS) и отдельные защищённые ярлыки Рабочего стола для **Claude Desktop** и **изолированного браузера `Claude Web (Aegis Browser)`**: согласует `TZ` и `LANG` с регионом VPN, отключает фоновую телеметрию CLI, блокирует утечку WebRTC UDP и проверяет параметры TLS, MCP и права доступа к файлам настроек. |
+| **`[3]` Запуск Claude Desktop под защитой** | Открывает `Claude.exe` / `Claude.app` с изолированным часовым поясом, локалью и политикой Chromium `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`. |
+| **`[4]` Изолированный браузер для Claude (`claude.ai`)** | Открывает отдельное изолированное окно Chrome / Brave / Edge с чистым профилем (без cookies и `ajs_anonymous_id` вашего основного браузера, с `TZ` региона VPN и защитой WebRTC). Предназначено для авторизации по ссылке OAuth и работы на `claude.ai`. |
+| **`[5]` Сброс локальных ID Claude** | Удаляет `machineID`, `userID`, `ant-did`, реестр `pk1:*`, соли телеметрии, `config.json.journal`, cookies приложения **и профиль браузера Aegis** (не затрагивая ваш основной браузер). **Все чаты, сессии, MCP-серверы и `MEMORY.md` сохраняются.** |
+| **`[6]` Восстановление (Restore)** | Восстанавливает исходный `PATH` / `.zshrc` и файлы конфигураций из транзакционной резервной копии с проверкой `SHA-256`. |
 
 ### Запуск из командной строки (CLI / Автоматизация)
 
@@ -149,6 +149,6 @@ bash macos/reset-claude-identity.command --apply
 
 ## Сообщество и сайт / Community & Website
 
-- **[🌐 Сайт и интерактивный гид — aigis.help](https://aigis.help)** — живое превью TUI и пошаговая инструкция. / Live TUI simulator & guide.
-- **[💬 Чат — обсуждаем тут](https://t.me/+7s28qgf7IWliMDdi)** — вопросы, помощь, обсуждение. / Questions, help, discussion.
-- **[📡 Канал «AI Маяк»](https://t.me/my_ai_mayak)** — уведомляем о ресетах лимитов Claude и Codex и прогнозируем их. / We post and predict Claude and Codex resets.
+- **[🌐 Сайт и интерактивное руководство — aigis.help](https://aigis.help)** — интерактивный обзор TUI и пошаговая инструкция. / Live TUI simulator & guide.
+- **[💬 Чат сообщества](https://t.me/+7s28qgf7IWliMDdi)** — вопросы, помощь и обсуждение. / Questions, help, discussion.
+- **[📡 Канал «AI Маяк»](https://t.me/my_ai_mayak)** — уведомления об обновлениях лимитов Claude и Codex и их прогнозирование. / We post and predict Claude and Codex limit resets.

@@ -119,7 +119,7 @@ render_network_report() {
   local asn_label="${NET_ASN}${NET_ORG:+ $NET_ORG}"
   if [ "$NET_IS_TOR" -eq 1 ] || [ "$NET_IS_ABUSER" -eq 1 ]; then
     ui_badge err "$(tr_text "Репутация IP / ASN" "IP / ASN Reputation")" \
-      "$(tr_text "Высокий риск бана (Tor / Abuse)" "High ban risk (Tor / Abuser)")${asn_label:+ · $asn_label}"
+      "$(tr_text "Высокий риск блокировки (Tor / Abuse)" "High ban risk (Tor / Abuser)")${asn_label:+ · $asn_label}"
   elif [ "$NET_TYPE" = "datacenter" ]; then
     ui_badge warn "$(tr_text "Репутация IP / ASN" "IP / ASN Reputation")" \
       "$(tr_text "Хостинг / Дата-центр — резидентский ISP безопаснее" "Datacenter / Hosting — residential ISP is safer")${asn_label:+ · $asn_label}"
@@ -377,8 +377,8 @@ launch_protected_desktop_macos() {
 launch_protected_browser_macos() {
   if [ -x "$RUNTIME_DIR/Launch-ClaudeBrowser.command" ]; then
     "$RUNTIME_DIR/Launch-ClaudeBrowser.command" "$BROWSER_URL"
-    ui_badge ok "Aegis Browser" "$(tr_text "Открыт с чистыми куки/LocalStorage, TZ и защитой WebRTC UDP" "Opened with isolated cookies/LocalStorage, TZ & WebRTC UDP guard")"
-    printf '  %sℹ %s%s\n' "$C_MUTED" "$(tr_text "При сбросе ID [5] профиль этого браузера очищается автоматически, не трогая ваш личный браузер." "Running ID Reset [5] wipes this profile automatically without touching your personal browser.")" "$C_RESET"
+    ui_badge ok "Aegis Browser" "$(tr_text "Открыт с изолированными cookies/LocalStorage, TZ и защитой WebRTC UDP" "Opened with isolated cookies/LocalStorage, TZ & WebRTC UDP guard")"
+    printf '  %sℹ %s%s\n' "$C_MUTED" "$(tr_text "При сбросе идентификаторов [5] профиль этого браузера очищается автоматически, не затрагивая ваш основной браузер." "Running ID Reset [5] wipes this profile automatically without touching your personal browser.")" "$C_RESET"
     return 0
   fi
   local br_spec=""
