@@ -58,141 +58,182 @@ Initialize-AegisLanguage -RequestedLang $Lang
 
 $script:LastNetworkReport = $null
 
+function Format-AegisRouteName {
+    param([string]$Route)
+    if ([string]::IsNullOrWhiteSpace($Route)) { return '—' }
+    return $Route.ToUpperInvariant()
+}
+
+function Format-AegisRestoreError {
+    param([string]$Code)
+    if ([string]::IsNullOrWhiteSpace($Code)) { return (Select-Text 'Неизвестная ошибка' 'Unknown error') }
+    if ($Code -eq 'no_backups_found') { return (Select-Text 'Резервные копии не найдены' 'No backups found') }
+    if ($Code -like 'backup_not_found:*') { return (Select-Text "Резервная копия не найдена: $($Code.Substring(17))" "Backup not found: $($Code.Substring(17))") }
+    if ($Code -like 'corrupt_backup_*') { return (Select-Text "Резервная копия повреждена ($Code) — восстановление остановлено" "Backup is corrupted ($Code) — restore stopped") }
+    if ($Code -like '* changed after repair; use -Force to overwrite it') {
+        $path = $Code.Substring(0, $Code.Length - ' changed after repair; use -Force to overwrite it'.Length)
+        return (Select-Text "Файл изменён после настройки: $path. Чтобы перезаписать его, запустите восстановление с -Force" "File changed after setup: $path. Re-run restore with -Force to overwrite it")
+    }
+    return $Code
+}
+
 function Show-AegisNetworkReport {
     param($Net)
-    Write-AegisSection (Select-Text 'Сетевой выход и доступность Anthropic' 'Network Egress & Anthropic Route')
+    Write-AegisSection (Select-Text 'Сетевой выход и доступность Anthropic' 'Network egress & Anthropic route')
 
-    $routeLabel = Select-Text 'Маршрут к Anthropic' 'Anthropic API Route'
+    $routeLabel = Select-Text 'Маршрут к Anthropic' 'Anthropic route'
+    $routeName = Format-AegisRouteName $Net.SelectedRoute
     if ($Net.RouteVerified) {
         Write-AegisBadge -Status 'ok' -Label $routeLabel -Detail (
             Select-Text `
-                "Разрешён ($($Net.AnthropicDetail)) · Политика: $($Net.SelectedRoute.ToUpperInvariant()) · Выход: $($Net.CountryCode) ($($Net.CloudflareColo)) · IP: $($Net.MaskedEgressIp)" `
-                "Allowed ($($Net.AnthropicDetail)) · Policy: $($Net.SelectedRoute.ToUpperInvariant()) · Egress: $($Net.CountryCode) ($($Net.CloudflareColo)) · IP: $($Net.MaskedEgressIp)"
+                "Доступен ($($Net.AnthropicDetail)) · маршрут: $routeName · выход: $($Net.CountryCode) ($($Net.CloudflareColo)) · IP: $($Net.MaskedEgressIp)" `
+                "Allowed ($($Net.AnthropicDetail)) · route: $routeName · egress: $($Net.CountryCode) ($($Net.CloudflareColo)) · IP: $($Net.MaskedEgressIp)"
         )
     } elseif ($Net.AnthropicStatus -eq 'blocked_by_anthropic') {
         Write-AegisBadge -Status 'err' -Label $routeLabel -Detail (
             Select-Text `
-                "ЗАБЛОКИРОВАН ($($Net.AnthropicDetail)) · Регион выхода: $($Net.CountryCode)" `
-                "BLOCKED ($($Net.AnthropicDetail)) · Egress country: $($Net.CountryCode)"
+                "Заблокирован ($($Net.AnthropicDetail)) · регион выхода: $($Net.CountryCode)" `
+                "Blocked ($($Net.AnthropicDetail)) · egress country: $($Net.CountryCode)"
         )
+        Add-AegisAdvice -Severity 'err' `
+            -ProblemRu 'Маршрут к Anthropic заблокирован' -ProblemEn 'The Anthropic route is blocked' `
+            -ActionRu 'Смените сервер VPN и повторите проверку [1]' -ActionEn 'Switch VPN server and re-run check [1]'
     } else {
         Write-AegisBadge -Status 'err' -Label $routeLabel -Detail (
             Select-Text `
-                "Недоступен ($($Net.AnthropicDetail)) · Direct: $($Net.DirectAnthropicDetail) · System: $($Net.SystemAnthropicDetail)" `
-                "Unreachable ($($Net.AnthropicDetail)) · Direct: $($Net.DirectAnthropicDetail) · System: $($Net.SystemAnthropicDetail)"
+                "Недоступен ($($Net.AnthropicDetail)) · напрямую: $($Net.DirectAnthropicDetail) · через прокси: $($Net.SystemAnthropicDetail)" `
+                "Unreachable ($($Net.AnthropicDetail)) · direct: $($Net.DirectAnthropicDetail) · via proxy: $($Net.SystemAnthropicDetail)"
         )
+        Add-AegisAdvice -Severity 'err' `
+            -ProblemRu 'Маршрут к Anthropic недоступен' -ProblemEn 'The Anthropic route is unreachable' `
+            -ActionRu 'Проверьте подключение VPN, смените сервер и повторите проверку [1]' -ActionEn 'Check the VPN connection, switch server and re-run check [1]'
     }
 
     if ($Net.ProxyOnlySplit) {
-        Write-AegisBadge -Status 'warn' -Label (Select-Text 'Режим VPN / Прокси' 'VPN / Proxy Mode') -Detail (
+        Write-AegisBadge -Status 'warn' -Label (Select-Text 'Режим VPN' 'VPN mode') -Detail (
             Select-Text `
-                "Прокси-режим без TUN (System=$($Net.SystemCountry), Direct=$($Net.DirectCountry)). Обязательна изоляция System!" `
-                "Proxy-only split (System=$($Net.SystemCountry), Direct=$($Net.DirectCountry)). System proxy policy required!"
+                "Только системный прокси, без TUN (через прокси: $($Net.SystemCountry), напрямую: $($Net.DirectCountry))" `
+                "System proxy only, no TUN (via proxy: $($Net.SystemCountry), direct: $($Net.DirectCountry))"
         )
+        Add-AegisAdvice `
+            -ProblemRu 'VPN работает только как системный прокси' -ProblemEn 'The VPN works only as a system proxy' `
+            -ActionRu 'Включите защиту среды [2] — она направит Claude через системный прокси' -ActionEn 'Enable Runtime Guard [2] to route Claude via the system proxy'
     } elseif ($Net.ProxyConfigured) {
-        Write-AegisBadge -Status 'info' -Label (Select-Text 'Системный прокси' 'System Proxy') -Detail "$($Net.ProxyDisplay) ($($Net.ProxySource))"
+        Write-AegisBadge -Status 'info' -Label (Select-Text 'Системный прокси' 'System proxy') -Detail "$($Net.ProxyDisplay) ($($Net.ProxySource))"
     }
 
     if ($Net.RegionDisagreement) {
-        Write-AegisBadge -Status 'warn' -Label (Select-Text 'Сверка региона' 'Region Consistency') -Detail (
+        Write-AegisBadge -Status 'warn' -Label (Select-Text 'Сверка региона' 'Region check') -Detail (
             Select-Text `
-                "Расхождение маршрутов: Cloudflare=$($Net.CountryCode), GeoIP=$($Net.GeoCountry) (возможна ошибка раздельной маршрутизации split-routing)" `
-                "Route disagreement: Cloudflare=$($Net.CountryCode), GeoIP=$($Net.GeoCountry) (split-routing detected!)"
+                "Регион не совпадает: Cloudflare=$($Net.CountryCode), GeoIP=$($Net.GeoCountry) (возможна ошибка раздельной маршрутизации)" `
+                "Region mismatch: Cloudflare=$($Net.CountryCode), GeoIP=$($Net.GeoCountry) (possible split-routing issue)"
         )
+        Add-AegisAdvice `
+            -ProblemRu 'Регион Cloudflare и GeoIP не совпадают' -ProblemEn 'Cloudflare and GeoIP regions differ' `
+            -ActionRu 'Проверьте правила раздельной маршрутизации в клиенте VPN' -ActionEn 'Check split-routing rules in your VPN client'
     } else {
-        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Профиль региона' 'Regional Profile') -Detail "TZ=$($Net.RecommendedTimezone) · Locale=$($Net.RecommendedLocale)"
+        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Профиль региона' 'Regional profile') -Detail (
+            Select-Text "TZ=$($Net.RecommendedTimezone) · локаль $($Net.RecommendedLocale)" "TZ=$($Net.RecommendedTimezone) · locale $($Net.RecommendedLocale)"
+        )
     }
 
-    # Reputation
-    $repLabel = Select-Text 'Репутация IP / ASN' 'IP / ASN Reputation'
+    $repLabel = Select-Text 'Репутация IP / ASN' 'IP / ASN reputation'
     $asnInfo = ("$($Net.Asn) $($Net.Org)").Trim()
     $asnSuffix = if (-not [string]::IsNullOrWhiteSpace($asnInfo)) { " · $asnInfo" } else { '' }
     if ($Net.IsTor -or $Net.IsAbuser) {
-        Write-AegisBadge -Status 'err' -Label $repLabel -Detail (
-            (Select-Text 'Высокий риск блокировки (Tor / Abuse)' 'High ban risk (Tor / Abuser flagged)') + $asnSuffix
-        )
+        Write-AegisBadge -Status 'err' -Label $repLabel -Detail ((Select-Text 'Высокий риск блокировки (Tor / abuse)' 'High block risk (Tor / abuse)') + $asnSuffix)
+        Add-AegisAdvice -Severity 'err' `
+            -ProblemRu 'IP-адрес отмечен как Tor / abuse' -ProblemEn 'The IP address is flagged as Tor / abuse' `
+            -ActionRu 'Смените сервер VPN' -ActionEn 'Switch VPN server'
     } elseif ($Net.IsDatacenter) {
-        Write-AegisBadge -Status 'warn' -Label $repLabel -Detail (
-            (Select-Text 'Хостинг / Дата-центр — резидентский ISP безопаснее' 'Datacenter / Hosting — residential ISP is safer') + $asnSuffix
-        )
+        Write-AegisBadge -Status 'warn' -Label $repLabel -Detail ((Select-Text 'Хостинг / дата-центр — резидентный IP надёжнее' 'Hosting / datacenter — a residential IP is more reliable') + $asnSuffix)
+        Add-AegisAdvice `
+            -ProblemRu 'IP-адрес принадлежит дата-центру' -ProblemEn 'The IP address belongs to a datacenter' `
+            -ActionRu 'По возможности используйте резидентный IP-адрес' -ActionEn 'Prefer a residential IP address if possible'
     } elseif ($Net.NetworkType -in @('isp', 'mobile')) {
-        Write-AegisBadge -Status 'ok' -Label $repLabel -Detail (
-            (Select-Text "Чистый тип сети ($($Net.NetworkType.ToUpperInvariant()))" "Clean network type ($($Net.NetworkType.ToUpperInvariant()))") + $asnSuffix
-        )
+        Write-AegisBadge -Status 'ok' -Label $repLabel -Detail ((Select-Text "Тип сети: $($Net.NetworkType.ToUpperInvariant())" "Network type: $($Net.NetworkType.ToUpperInvariant())") + $asnSuffix)
     } else {
         Write-AegisBadge -Status 'muted' -Label $repLabel -Detail (Select-Text 'Не удалось определить ASN' 'ASN lookup unavailable')
     }
 
-    # Stability
-    $stabLabel = Select-Text 'Стабильность IP' 'Egress Stability'
+    $stabLabel = Select-Text 'Стабильность IP' 'Egress stability'
     switch ($Net.StabilityStatus) {
         'same_egress_as_previous_observation' {
-            Write-AegisBadge -Status 'ok' -Label $stabLabel -Detail (Select-Text 'IP не менялся с прошлой проверки' 'Same egress IP as previous check')
+            Write-AegisBadge -Status 'ok' -Label $stabLabel -Detail (Select-Text 'IP-адрес не менялся с прошлой проверки' 'Same egress IP as the previous check')
         }
         'egress_changed_since_previous_observation' {
             $countryWarn = if ($Net.ChangedCountry) {
-                Select-Text " (сменилась страна: $($Net.PreviousCountry) -> $($Net.CountryCode)!)" " (country changed: $($Net.PreviousCountry) -> $($Net.CountryCode)!)"
+                Select-Text " (сменилась страна: $($Net.PreviousCountry) → $($Net.CountryCode))" " (country changed: $($Net.PreviousCountry) → $($Net.CountryCode))"
             } else { '' }
-            Write-AegisBadge -Status 'warn' -Label $stabLabel -Detail ((Select-Text 'Выходной IP изменился с прошлой проверки' 'Egress IP changed since previous check') + $countryWarn)
+            Write-AegisBadge -Status 'warn' -Label $stabLabel -Detail ((Select-Text 'Выходной IP-адрес изменился с прошлой проверки' 'Egress IP changed since the previous check') + $countryWarn)
+            Add-AegisAdvice `
+                -ProblemRu 'Выходной IP-адрес сменился с прошлой проверки' -ProblemEn 'The egress IP changed since the previous check' `
+                -ActionRu 'Убедитесь, что VPN не переключает серверы автоматически' -ActionEn 'Make sure the VPN does not switch servers automatically'
         }
         default {
-            Write-AegisBadge -Status 'info' -Label $stabLabel -Detail (Select-Text 'Первое наблюдение (сырой IP не сохраняется на диск)' 'First observation (raw IP is never stored on disk)')
+            Write-AegisBadge -Status 'info' -Label $stabLabel -Detail (Select-Text 'Первая проверка (реальный IP-адрес не сохраняется на диск)' 'First check (the real IP is never stored on disk)')
         }
     }
 
-    Write-AegisSection (Select-Text 'Проверка утечек (IPv6 · UDP WebRTC · DNS)' 'Leak Audit (IPv6 · UDP WebRTC · DNS)')
+    Write-AegisSection (Select-Text 'Проверка утечек (IPv6 · UDP WebRTC · DNS)' 'Leak checks (IPv6 · UDP WebRTC · DNS)')
 
-    # IPv6
     switch ($Net.IPv6Status) {
         'not_available' {
-            Write-AegisBadge -Status 'ok' -Label 'IPv6 Egress' -Detail (Select-Text 'Отключён / не маршрутизируется (утечки нет)' 'Not routed (no IPv6 leak)')
+            Write-AegisBadge -Status 'ok' -Label 'IPv6' -Detail (Select-Text 'Отключён / не маршрутизируется (утечки нет)' 'Off / not routed (no leak)')
         }
         'same_as_https' {
-            Write-AegisBadge -Status 'ok' -Label 'IPv6 Egress' -Detail (Select-Text "Совпадает с основным маршрутом ($($Net.IPv6Country))" "Matches primary HTTPS route ($($Net.IPv6Country))")
+            Write-AegisBadge -Status 'ok' -Label 'IPv6' -Detail (Select-Text "Совпадает с основным маршрутом ($($Net.IPv6Country))" "Matches the main route ($($Net.IPv6Country))")
         }
         'same_country_dualstack' {
-            Write-AegisBadge -Status 'ok' -Label 'IPv6 Egress' -Detail (Select-Text "Тот же регион ($($Net.IPv6Country)), dual-stack" "Same country ($($Net.IPv6Country)), dual-stack")
+            Write-AegisBadge -Status 'ok' -Label 'IPv6' -Detail (Select-Text "Тот же регион ($($Net.IPv6Country)), двойной стек" "Same region ($($Net.IPv6Country)), dual stack")
         }
         default {
-            Write-AegisBadge -Status 'err' -Label 'IPv6 Egress' -Detail (
-                Select-Text "УТЕЧКА IPv6! Трафик IPv6 выходит через $($Net.IPv6Country) (основной: $($Net.CountryCode))" "IPv6 LEAK! IPv6 exits via $($Net.IPv6Country) (HTTPS: $($Net.CountryCode))"
+            Write-AegisBadge -Status 'err' -Label 'IPv6' -Detail (
+                Select-Text "Утечка: трафик IPv6 выходит через $($Net.IPv6Country) (основной маршрут: $($Net.CountryCode))" "Leak: IPv6 exits via $($Net.IPv6Country) (main route: $($Net.CountryCode))"
             )
+            Add-AegisAdvice -Severity 'err' `
+                -ProblemRu 'Утечка IPv6' -ProblemEn 'IPv6 leak' `
+                -ActionRu 'Отключите IPv6 в системе или включите режим TUN в VPN' -ActionEn 'Disable IPv6 or enable TUN mode in your VPN'
         }
     }
 
-    # UDP STUN
     switch ($Net.UdpStunStatus) {
         'not_available' {
             Write-AegisBadge -Status 'ok' -Label 'UDP / WebRTC (STUN)' -Detail (Select-Text 'Прямой UDP закрыт (утечки нет)' 'Direct UDP blocked (no leak)')
         }
         'same_as_https' {
-            Write-AegisBadge -Status 'ok' -Label 'UDP / WebRTC (STUN)' -Detail (Select-Text "Завёрнут в VPN-туннель ($($Net.UdpStunMaskedIp))" "Routed through VPN tunnel ($($Net.UdpStunMaskedIp))")
+            Write-AegisBadge -Status 'ok' -Label 'UDP / WebRTC (STUN)' -Detail (Select-Text "Проходит через VPN ($($Net.UdpStunMaskedIp))" "Routed through the VPN ($($Net.UdpStunMaskedIp))")
         }
         default {
             Write-AegisBadge -Status 'warn' -Label 'UDP / WebRTC (STUN)' -Detail (
-                Select-Text "Прямой UDP идёт мимо прокси ($($Net.UdpStunMaskedIp))! Запускайте Claude Desktop через защищённый лаунчер [3]" "UDP bypasses proxy ($($Net.UdpStunMaskedIp))! Launch Claude Desktop via Protected Mode [3]"
+                Select-Text "Прямой UDP проходит в обход прокси ($($Net.UdpStunMaskedIp))" "Direct UDP bypasses the proxy ($($Net.UdpStunMaskedIp))"
             )
+            Add-AegisAdvice `
+                -ProblemRu 'Трафик UDP проходит в обход прокси' -ProblemEn 'UDP traffic bypasses the proxy' `
+                -ActionRu 'Запускайте Claude Desktop через пункт [3]' -ActionEn 'Launch Claude Desktop via option [3]'
         }
     }
 
-    # DNS
     switch ($Net.DnsStatus) {
         'same_country' {
-            Write-AegisBadge -Status 'ok' -Label 'System DNS' -Detail (Select-Text "Резолвер в стране выхода ($($Net.DnsResolverCountry) · $($Net.DnsMaskedResolver))" "Resolver matches egress country ($($Net.DnsResolverCountry) · $($Net.DnsMaskedResolver))")
+            Write-AegisBadge -Status 'ok' -Label 'DNS' -Detail (Select-Text "Резолвер в стране выхода ($($Net.DnsResolverCountry) · $($Net.DnsMaskedResolver))" "Resolver in the egress country ($($Net.DnsResolverCountry) · $($Net.DnsMaskedResolver))")
         }
         'country_mismatch' {
-            Write-AegisBadge -Status 'err' -Label 'System DNS' -Detail (
-                Select-Text "УТЕЧКА DNS! Резолвер в $($Net.DnsResolverCountry) ($($Net.DnsMaskedResolver)) — включите TUN/Fake-IP или DoH в VPN" "DNS LEAK! Resolver in $($Net.DnsResolverCountry) ($($Net.DnsMaskedResolver)) — enable TUN/Fake-IP or DoH in VPN"
+            Write-AegisBadge -Status 'err' -Label 'DNS' -Detail (
+                Select-Text "Утечка: резолвер в $($Net.DnsResolverCountry) ($($Net.DnsMaskedResolver))" "Leak: resolver in $($Net.DnsResolverCountry) ($($Net.DnsMaskedResolver))"
             )
+            Add-AegisAdvice -Severity 'err' `
+                -ProblemRu 'Утечка DNS' -ProblemEn 'DNS leak' `
+                -ActionRu 'Включите TUN / Fake-IP или DNS-over-HTTPS в VPN' -ActionEn 'Enable TUN / Fake-IP or DNS-over-HTTPS in your VPN'
         }
         'different_country_non_blocked' {
-            Write-AegisBadge -Status 'info' -Label 'System DNS' -Detail (Select-Text "Глобальный резолвер ($($Net.DnsResolverCountry) · $($Net.DnsMaskedResolver))" "Global Anycast resolver ($($Net.DnsResolverCountry) · $($Net.DnsMaskedResolver))")
+            Write-AegisBadge -Status 'info' -Label 'DNS' -Detail (Select-Text "Глобальный резолвер ($($Net.DnsResolverCountry) · $($Net.DnsMaskedResolver))" "Global anycast resolver ($($Net.DnsResolverCountry) · $($Net.DnsMaskedResolver))")
         }
         'observed' {
-            Write-AegisBadge -Status 'ok' -Label 'System DNS' -Detail (Select-Text "Резолвер проверен ($($Net.DnsMaskedResolver))" "Resolver verified ($($Net.DnsMaskedResolver))")
+            Write-AegisBadge -Status 'ok' -Label 'DNS' -Detail (Select-Text "Резолвер проверен ($($Net.DnsMaskedResolver))" "Resolver verified ($($Net.DnsMaskedResolver))")
         }
         default {
-            Write-AegisBadge -Status 'muted' -Label 'System DNS' -Detail (Select-Text 'TXT-проверка резолвера недоступна' 'Resolver TXT probe unavailable')
+            Write-AegisBadge -Status 'muted' -Label 'DNS' -Detail (Select-Text 'Проверка резолвера недоступна' 'Resolver check unavailable')
         }
     }
 }
@@ -202,73 +243,98 @@ function Show-AegisLocalAudit {
         [string]$ProjectDir = '',
         [string]$ObservedCountry = ''
     )
-    Write-AegisSection (Select-Text 'Локальная среда, прокси и конфигурация Claude' 'Local Environment, Proxy & Claude Configs')
+    Write-AegisSection (Select-Text 'Локальная среда, прокси и настройки Claude' 'Local environment, proxy & Claude settings')
 
     $rt = Get-AegisRuntimeProfileStatus
     if ($rt.Active -and $rt.PathIntegrated) {
-        Write-AegisBadge -Status 'ok' -Label 'Runtime Profile (CLI)' -Detail "Active · TZ=$($rt.Timezone) · $($rt.Locale) · Policy=$($rt.NetworkPolicy)"
+        Write-AegisBadge -Status 'ok' -Label 'Runtime Profile (CLI)' -Detail (
+            Select-Text "Включён · TZ=$($rt.Timezone) · $($rt.Locale) · маршрут $(Format-AegisRouteName $rt.NetworkPolicy)" "On · TZ=$($rt.Timezone) · $($rt.Locale) · route $(Format-AegisRouteName $rt.NetworkPolicy)"
+        )
     } elseif ($rt.Active) {
-        Write-AegisBadge -Status 'warn' -Label 'Runtime Profile (CLI)' -Detail (Select-Text 'Создан, но не стоит первым в HKCU PATH' 'Created, but not first in user PATH')
+        Write-AegisBadge -Status 'warn' -Label 'Runtime Profile (CLI)' -Detail (Select-Text 'Создан, но не активен в PATH пользователя' 'Created, but not active in the user PATH')
+        Add-AegisAdvice `
+            -ProblemRu 'Runtime Profile создан, но не активен в PATH' -ProblemEn 'Runtime Profile exists but is not active in PATH' `
+            -ActionRu 'Перезапустите терминал; если не помогло — повторите пункт [2]' -ActionEn 'Restart the terminal; if it persists, re-run option [2]'
     } else {
-        Write-AegisBadge -Status 'muted' -Label 'Runtime Profile (CLI)' -Detail (Select-Text 'Не включён (выберите пункт [2] для защиты)' 'Not enabled (use option [2] to enable)')
+        Write-AegisBadge -Status 'muted' -Label 'Runtime Profile (CLI)' -Detail (Select-Text 'Не включён — выберите пункт [2]' 'Off — choose option [2]')
     }
 
     $desk = Find-AegisClaudeDesktop
     if ($desk.Installed) {
         $launcherReady = (-not [string]::IsNullOrWhiteSpace($rt.DesktopLauncher))
+        $kindText = Get-AegisInstallKindText $desk.Kind
         Write-AegisBadge -Status $(if ($launcherReady) { 'ok' } else { 'info' }) -Label 'Claude Desktop' -Detail (
             Select-Text `
-                "Установлен ($($desk.Kind)) · Защищённый лаунчер: $(if ($launcherReady) { 'готов' } else { 'будет создан в [2]' })" `
-                "Installed ($($desk.Kind)) · Protected launcher: $(if ($launcherReady) { 'ready' } else { 'created via [2]' })"
+                "Установлен ($kindText) · защищённый запуск: $(if ($launcherReady) { 'готов' } else { 'будет создан в [2]' })" `
+                "Installed ($kindText) · protected launch: $(if ($launcherReady) { 'ready' } else { 'created via [2]' })"
         )
     } else {
-        Write-AegisBadge -Status 'muted' -Label 'Claude Desktop' -Detail (Select-Text 'Не обнаружен' 'Not installed')
+        Write-AegisBadge -Status 'muted' -Label 'Claude Desktop' -Detail (Select-Text 'Не установлен' 'Not installed')
     }
 
     $nt = Get-AegisNetworkTimeStatus -ObservedCountry $ObservedCountry
+    $ntpLabel = Select-Text 'Синхронизация времени' 'Time sync'
     if ($nt.NtpHealthy) {
-        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Синхронизация NTP' 'System Clock (NTP)') -Detail "W32Time $($nt.SyncType)"
+        Write-AegisBadge -Status 'ok' -Label $ntpLabel -Detail "W32Time ($($nt.SyncType))"
     } else {
-        Write-AegisBadge -Status 'warn' -Label (Select-Text 'Синхронизация NTP' 'System Clock (NTP)') -Detail (
-            Select-Text "Выключена ($($nt.SyncType)) — может ломать TLS/OAuth" "Disabled ($($nt.SyncType)) — may break TLS/OAuth"
+        Write-AegisBadge -Status 'warn' -Label $ntpLabel -Detail (
+            Select-Text "Выключена ($($nt.SyncType)) — может нарушать работу TLS и входа" "Off ($($nt.SyncType)) — may break TLS and sign-in"
         )
+        Add-AegisAdvice `
+            -ProblemRu 'Синхронизация времени выключена' -ProblemEn 'Time synchronization is off' `
+            -ActionRu 'Включите синхронизацию времени в настройках Windows или через пункт [2]' -ActionEn 'Enable time sync in Windows settings or via option [2]'
     }
 
+    $tzLabel = Select-Text 'Часовой пояс ОС' 'OS timezone'
     if ($nt.SensitiveTimeZone) {
-        $tzState = if ($rt.Active) { 'info' } else { 'warn' }
-        $tzMsg = if ($rt.Active) {
-            Select-Text "$($nt.SystemTimeZone) (перекрыт в Runtime Profile -> $($rt.Timezone))" "$($nt.SystemTimeZone) (masked by Runtime Profile -> $($rt.Timezone))"
+        if ($rt.Active) {
+            Write-AegisBadge -Status 'info' -Label $tzLabel -Detail (
+                Select-Text "$($nt.SystemTimeZone) (изолирован Runtime Profile → $($rt.Timezone))" "$($nt.SystemTimeZone) (isolated by Runtime Profile → $($rt.Timezone))"
+            )
         } else {
-            Select-Text "$($nt.SystemTimeZone) — открыт для Node.js/Electron без Runtime Profile!" "$($nt.SystemTimeZone) — visible to Node.js/Electron without Runtime Profile!"
+            Write-AegisBadge -Status 'warn' -Label $tzLabel -Detail (
+                Select-Text "$($nt.SystemTimeZone) — виден Node.js/Electron без Runtime Profile" "$($nt.SystemTimeZone) — visible to Node.js/Electron without Runtime Profile"
+            )
+            Add-AegisAdvice `
+                -ProblemRu 'Часовой пояс ОС виден приложению' -ProblemEn 'The OS timezone is visible to the app' `
+                -ActionRu 'Включите защиту среды [2]' -ActionEn 'Enable Runtime Guard [2]'
         }
-        Write-AegisBadge -Status $tzState -Label (Select-Text 'Часовой пояс ОС' 'OS Timezone') -Detail $tzMsg
     } else {
-        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Часовой пояс ОС' 'OS Timezone') -Detail $nt.SystemTimeZone
+        Write-AegisBadge -Status 'ok' -Label $tzLabel -Detail $nt.SystemTimeZone
     }
 
     $hiddenProxies = @(Get-AegisHiddenProxyAudit)
+    $hpLabel = Select-Text 'Скрытые прокси' 'Hidden proxies'
     if ($hiddenProxies.Count -eq 0) {
-        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Скрытые прокси' 'Hidden Proxy Configs') -Detail (Select-Text 'Не найдены в .gitconfig / .npmrc / профилях' 'Clean (.gitconfig / .npmrc / shell profiles)')
+        Write-AegisBadge -Status 'ok' -Label $hpLabel -Detail (Select-Text 'Не найдены в .gitconfig, .npmrc и профилях оболочки' 'None in .gitconfig, .npmrc or shell profiles')
     } else {
-        Write-AegisBadge -Status 'warn' -Label (Select-Text 'Скрытые прокси' 'Hidden Proxy Configs') -Detail (
-            Select-Text "Найдено записей: $($hiddenProxies.Count) (изолируются в Runtime Profile)" "Found $($hiddenProxies.Count) declaration(s) (isolated by Runtime Profile)"
+        Write-AegisBadge -Status 'warn' -Label $hpLabel -Detail (
+            Select-Text "Найдено записей: $($hiddenProxies.Count) (изолируются Runtime Profile)" "Found $($hiddenProxies.Count) declaration(s) (isolated by Runtime Profile)"
         )
         foreach ($hp in @($hiddenProxies | Select-Object -First 5)) {
             $locStr = if ($hp.Line -gt 0) { "$($hp.Location):$($hp.Line)" } else { $hp.Location }
-            Write-AegisLine "      · $locStr -> $($hp.Summary)" 'muted'
+            Write-AegisDetailLine "$locStr $(Get-AegisGlyph 'arrow') $($hp.Summary)"
         }
+        Add-AegisAdvice `
+            -ProblemRu 'Найдены прокси в .gitconfig / .npmrc' -ProblemEn 'Proxies found in .gitconfig / .npmrc' `
+            -ActionRu 'Включите защиту среды [2] — она изолирует их для Claude' -ActionEn 'Enable Runtime Guard [2] to isolate them for Claude'
     }
 
     $cfgAudit = Test-AegisClaudeConfigs -ProjectDir $ProjectDir
     if ($cfgAudit.Healthy) {
-        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Конфиги Claude & MCP' 'Claude & MCP Configs') -Detail (
-            Select-Text "Проверено файлов: $($cfgAudit.ScannedFiles.Count) · Проблем нет" "Checked $($cfgAudit.ScannedFiles.Count) file(s) · Healthy"
+        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Настройки Claude и MCP' 'Claude & MCP settings') -Detail (
+            Select-Text "Проверено файлов: $($cfgAudit.ScannedFiles.Count) · замечаний нет" "Checked $($cfgAudit.ScannedFiles.Count) file(s) · no issues"
         )
     } else {
         foreach ($iss in $cfgAudit.Issues) {
-            $msg = Select-Text $iss.MessageRu $iss.MessageEn
+            $msgRu = [string]$iss.MessageRu
+            $msgEn = [string]$iss.MessageEn
             $st = if ($iss.Severity -in @('err', 'warn', 'info')) { $iss.Severity } else { 'warn' }
-            Write-AegisBadge -Status $st -Label 'Config Audit' -Detail $msg
+            Write-AegisBadge -Status $st -Label (Select-Text 'Аудит настроек' 'Settings audit') -Detail (Select-Text $msgRu $msgEn)
+            if ($st -in @('err', 'warn')) {
+                Add-AegisAdvice -Severity $st -ProblemRu $msgRu -ProblemEn $msgEn `
+                    -ActionRu 'Включите защиту среды [2] — она исправит настройки' -ActionEn 'Enable Runtime Guard [2] to fix the settings'
+            }
         }
     }
 }
@@ -282,60 +348,77 @@ function Render-AegisDashboard {
     $cfg = Test-AegisClaudeConfigs -ProjectDir $Project
 
     Write-Host ''
+    $netLabel = Select-Text 'Сеть Anthropic' 'Anthropic route'
+    $leakLabel = Select-Text 'Утечки трафика' 'Traffic leaks'
     if ($null -ne $script:LastNetworkReport) {
         $n = $script:LastNetworkReport
-        $st = if ($n.RouteVerified) { 'ok' } else { 'err' }
-        $leakWarn = ($n.IPv6Status -eq 'different_from_https' -or $n.DnsStatus -eq 'country_mismatch' -or $n.UdpStunStatus -eq 'different_from_https')
-        Write-AegisBadge -Status $st -Label (Select-Text 'Сеть Anthropic' 'Anthropic Route') -Detail (
-            Select-Text `
-                "$(if ($n.RouteVerified) { 'Разрешён' } else { 'Блок/Ошибка' }) ($($n.CountryCode) · $($n.SelectedRoute.ToUpperInvariant()) · $($n.NetworkType.ToUpperInvariant()))" `
-                "$(if ($n.RouteVerified) { 'Allowed' } else { 'Blocked/Err' }) ($($n.CountryCode) · $($n.SelectedRoute.ToUpperInvariant()) · $($n.NetworkType.ToUpperInvariant()))"
-        )
-        Write-AegisBadge -Status $(if ($leakWarn) { 'warn' } else { 'ok' }) -Label (Select-Text 'Утечки трафика' 'Traffic Leaks') -Detail (
-            "IPv6: $($n.IPv6Status) · UDP: $($n.UdpStunStatus) · DNS: $($n.DnsStatus)"
-        )
+        $netType = if ([string]::IsNullOrWhiteSpace($n.NetworkType)) { '' } else { ' · ' + $n.NetworkType.ToUpperInvariant() }
+        $where = "$($n.CountryCode) · $(Format-AegisRouteName $n.SelectedRoute)$netType"
+        if ($n.RouteVerified) {
+            Write-AegisBadge -Status 'ok' -Label $netLabel -Detail (Select-Text "Доступен ($where)" "Allowed ($where)")
+        } else {
+            Write-AegisBadge -Status 'err' -Label $netLabel -Detail (Select-Text "Заблокирован или недоступен ($where)" "Blocked or unreachable ($where)")
+        }
+        $leak = ($n.IPv6Status -eq 'different_from_https' -or $n.DnsStatus -eq 'country_mismatch' -or $n.UdpStunStatus -notin @('not_available', 'same_as_https'))
+        $leakText = 'IPv6: {0} · UDP: {1} · DNS: {2}' -f (Get-AegisLeakText 'ipv6' $n.IPv6Status), (Get-AegisLeakText 'udp' $n.UdpStunStatus), (Get-AegisLeakText 'dns' $n.DnsStatus)
+        Write-AegisBadge -Status $(if ($leak) { 'warn' } else { 'ok' }) -Label $leakLabel -Detail $leakText
     } else {
-        $pxText = if ($sysProxy.Configured) { "$($sysProxy.Display) ($($sysProxy.Source))" } else { Select-Text 'Прямое соединение / TUN (запустите [1] для проверки)' 'Direct / TUN (run [1] for live leak check)' }
-        Write-AegisBadge -Status 'info' -Label (Select-Text 'Сетевой маршрут' 'Network Route') -Detail $pxText
+        $pxText = if ($sysProxy.Configured) {
+            Select-Text "Не проверено — выберите [1] · прокси $($sysProxy.Display)" "Not checked — choose [1] · proxy $($sysProxy.Display)"
+        } else {
+            Select-Text 'Не проверено — выберите [1]' 'Not checked — choose [1]'
+        }
+        Write-AegisBadge -Status 'info' -Label $netLabel -Detail $pxText
+        Write-AegisBadge -Status 'muted' -Label $leakLabel -Detail (Select-Text 'Не проверено' 'Not checked')
     }
 
+    $rtLabel = Select-Text 'Защита Runtime' 'Runtime Guard'
     if ($rt.Active -and $rt.PathIntegrated) {
-        Write-AegisBadge -Status 'active' -Label (Select-Text 'Защита Runtime' 'Runtime Guard') -Detail (
-            Select-Text "Активна (TZ=$($rt.Timezone) · Маршрут: $($rt.NetworkPolicy.ToUpperInvariant()))" "Active (TZ=$($rt.Timezone) · Policy: $($rt.NetworkPolicy.ToUpperInvariant()))"
+        Write-AegisBadge -Status 'active' -Label $rtLabel -Detail (
+            Select-Text "Включена (TZ=$($rt.Timezone) · маршрут $(Format-AegisRouteName $rt.NetworkPolicy))" "On (TZ=$($rt.Timezone) · route $(Format-AegisRouteName $rt.NetworkPolicy))"
+        )
+    } elseif ($rt.Active) {
+        Write-AegisBadge -Status 'warn' -Label $rtLabel -Detail (
+            Select-Text 'Не активна в PATH — перезапустите терминал или повторите [2]' 'Not active in PATH — restart the terminal or re-run [2]'
         )
     } else {
-        Write-AegisBadge -Status 'muted' -Label (Select-Text 'Защита Runtime' 'Runtime Guard') -Detail (
-            Select-Text 'Выключена — нажмите [2] для изоляции TZ, прокси и телеметрии' 'Inactive — choose [2] to isolate TZ, proxy & telemetry'
-        )
+        Write-AegisBadge -Status 'muted' -Label $rtLabel -Detail (Select-Text 'Выключена — выберите [2]' 'Off — choose [2]')
     }
 
-    $envOk = ($nt.NtpHealthy -and $cfg.Healthy -and (-not $nt.SensitiveTimeZone -or $rt.Active))
-    $envSummary = if ($envOk) {
-        Select-Text "NTP в норме · Конфиги чистые · Пояс ОС: $($nt.SystemTimeZone)" "NTP healthy · Configs clean · OS TZ: $($nt.SystemTimeZone)"
+    $tzExposed = ($nt.SensitiveTimeZone -and -not $rt.Active)
+    $envOk = ($nt.NtpHealthy -and $cfg.Healthy -and -not $tzExposed)
+    $envLabel = Select-Text 'Параметры среды' 'Environment'
+    if ($envOk) {
+        $tzPart = if ($nt.SensitiveTimeZone) { Select-Text 'пояс ОС изолирован' 'OS timezone isolated' } else { Select-Text "пояс ОС: $($nt.SystemTimeZone)" "OS timezone: $($nt.SystemTimeZone)" }
+        Write-AegisBadge -Status 'ok' -Label $envLabel -Detail ((Select-Text 'NTP в норме · конфигурация проверена · ' 'NTP OK · configuration verified · ') + $tzPart)
     } else {
         $parts = New-Object System.Collections.Generic.List[string]
-        if (-not $nt.NtpHealthy) { [void]$parts.Add((Select-Text 'NTP выключен' 'NTP disabled')) }
-        if ($nt.SensitiveTimeZone -and -not $rt.Active) { [void]$parts.Add((Select-Text "Пояс ОС: $($nt.SystemTimeZone)" "OS TZ: $($nt.SystemTimeZone)")) }
-        if (-not $cfg.Healthy) { [void]$parts.Add((Select-Text 'Есть замечания к settings.json' 'Config warnings found')) }
-        ($parts -join ' · ')
+        if (-not $nt.NtpHealthy) { [void]$parts.Add((Select-Text 'NTP выключен' 'NTP off')) }
+        if ($tzExposed) { [void]$parts.Add((Select-Text 'пояс ОС виден приложению' 'OS timezone visible to the app')) }
+        if (-not $cfg.Healthy) { [void]$parts.Add((Select-Text 'есть замечания к настройкам' 'settings need attention')) }
+        Write-AegisBadge -Status 'warn' -Label $envLabel -Detail ($parts -join ' · ')
     }
-    Write-AegisBadge -Status $(if ($envOk) { 'ok' } else { 'warn' }) -Label (Select-Text 'Гигиена системы' 'System Hygiene') -Detail $envSummary
 }
 
 function Invoke-ActionCheck {
     param([bool]$WithNetwork = $true, [bool]$AsJson = $false)
     if (-not $AsJson) {
-        Write-AegisHeader -Subtitle (Select-Text 'Полная диагностика среды и утечек' 'Full Environment & Leak Diagnostic')
+        Write-AegisHeader -Subtitle (Select-Text 'Диагностика сети и среды' 'Network & Environment Check')
         Write-Host ''
+        Reset-AegisVerdict
     }
 
     $netRep = $null
     if ($WithNetwork) {
-        $stepCb = if ($AsJson) { $null } else {
-            { param([string]$msg) Write-AegisLine "  ◌ $msg" 'muted' }
-        }
+        $stepCb = if ($AsJson) { $null } else { { param([string]$msg) Write-AegisStep $msg } }
+        $timer = [System.Diagnostics.Stopwatch]::StartNew()
         $netRep = Invoke-AegisNetworkCheck -PreferredRoute $Route -PersistObservation $false -OnStep $stepCb
+        $timer.Stop()
         $script:LastNetworkReport = $netRep
+        if (-not $AsJson) {
+            $secs = [Math]::Max(1, [int][Math]::Round($timer.Elapsed.TotalSeconds))
+            Write-AegisNote (Select-Text "Сетевая проверка завершена за $secs с" "Network check finished in $secs s") 'ok' 'muted'
+        }
     }
 
     if ($AsJson) {
@@ -356,11 +439,13 @@ function Invoke-ActionCheck {
     if ($null -ne $netRep) {
         Show-AegisNetworkReport -Net $netRep
     } else {
-        Write-AegisLine (Select-Text '  ℹ Сетевые пробы пропущены (передайте -Network для полной проверки маршрута и утечек).' '  ℹ Live network probes skipped (pass -Network for full route & leak checks).') 'muted'
+        Write-Host ''
+        Write-AegisNote (Select-Text 'Сетевые проверки пропущены (добавьте -Network для проверки маршрута и утечек).' 'Network probes skipped (add -Network to check the route and leaks).')
     }
 
     $obsC = if ($null -ne $netRep) { $netRep.CountryCode } else { '' }
     Show-AegisLocalAudit -ProjectDir $Project -ObservedCountry $obsC
+    Write-AegisVerdict
     return 0
 }
 
@@ -368,10 +453,10 @@ function Invoke-ActionRepair {
     param(
         [bool]$InteractiveMode = $false
     )
-    Write-AegisHeader -Subtitle (Select-Text 'Настройка защиты среды (Runtime Profile & Hygiene)' 'Configure Runtime Guard & Config Hygiene')
+    Write-AegisHeader -Subtitle (Select-Text 'Включение защиты среды' 'Enable Runtime Guard')
     Write-Host ''
 
-    $stepCb = { param([string]$msg) Write-AegisLine "  ◌ $msg" 'muted' }
+    $stepCb = { param([string]$msg) Write-AegisStep $msg }
     $netRep = if ($Network -or $InteractiveMode -or $null -eq $script:LastNetworkReport) {
         Invoke-AegisNetworkCheck -PreferredRoute $Route -PersistObservation $Apply -OnStep $stepCb
     } else {
@@ -386,39 +471,40 @@ function Invoke-ActionRepair {
     $brInfo     = Find-AegisChromiumBrowser
     $cfgAudit   = Test-AegisClaudeConfigs -ProjectDir $Project
     $ntStatus   = Get-AegisNetworkTimeStatus -ObservedCountry $netRep.CountryCode
+    $routeName  = Format-AegisRouteName $netRep.SelectedRoute
 
-    Write-AegisSection (Select-Text 'План изменений' 'Planned Protection Actions')
+    Write-AegisSection (Select-Text 'План изменений' 'Planned changes')
     if ($cliTargets.Count -gt 0) {
         foreach ($t in $cliTargets) {
-            Write-AegisBadge -Status 'active' -Label "CLI Wrapper ($($t.Name))" -Detail "TZ=$($netRep.RecommendedTimezone) · $($netRep.RecommendedLocale) · Route=$($netRep.SelectedRoute.ToUpperInvariant()) -> $($t.Executable)"
+            Write-AegisBadge -Status 'active' -Label (Select-Text "Обёртка CLI ($($t.Name))" "CLI wrapper ($($t.Name))") -Detail "TZ=$($netRep.RecommendedTimezone) · $($netRep.RecommendedLocale) · $routeName $(Get-AegisGlyph 'arrow') $($t.Executable)"
         }
     } else {
-        Write-AegisBadge -Status 'info' -Label 'CLI Wrapper (claude)' -Detail (Select-Text 'Claude Code CLI не найден в PATH (будет сохранён профиль и защита Desktop)' 'Claude Code CLI not found in PATH (profile & Desktop guard will still be saved)')
+        Write-AegisBadge -Status 'info' -Label (Select-Text 'Обёртка CLI (claude)' 'CLI wrapper (claude)') -Detail (Select-Text 'Claude Code CLI не найден в PATH — профиль и защита Desktop будут сохранены' 'Claude Code CLI not found in PATH — the profile and Desktop guard will still be saved')
     }
 
     if ($deskInfo.Installed) {
-        Write-AegisBadge -Status 'active' -Label 'Desktop Guard' -Detail (
+        Write-AegisBadge -Status 'active' -Label (Select-Text 'Защита Desktop' 'Desktop guard') -Detail (
             Select-Text `
-                "Создать защищённый лаунчер Claude Desktop (TZ=$($netRep.RecommendedTimezone) + блок WebRTC UDP)" `
-                "Create protected Claude Desktop launcher (TZ=$($netRep.RecommendedTimezone) + WebRTC UDP block)"
+                "Защищённый запуск Claude Desktop (TZ=$($netRep.RecommendedTimezone) + блокировка WebRTC UDP)" `
+                "Protected Claude Desktop launch (TZ=$($netRep.RecommendedTimezone) + WebRTC UDP block)"
         )
     }
     if ($brInfo.Found) {
-        Write-AegisBadge -Status 'active' -Label "Clean Browser ($($brInfo.Name))" -Detail (
+        Write-AegisBadge -Status 'active' -Label (Select-Text "Изолированный браузер ($($brInfo.Name))" "Isolated browser ($($brInfo.Name))") -Detail (
             Select-Text `
-                "Изолированный профиль для claude.ai (чистые куки + TZ=$($netRep.RecommendedTimezone) + блок WebRTC UDP)" `
-                "Isolated profile for claude.ai (clean cookies + TZ=$($netRep.RecommendedTimezone) + WebRTC UDP block)"
+                "Отдельный профиль для claude.ai (свои cookies + TZ=$($netRep.RecommendedTimezone) + блокировка WebRTC UDP)" `
+                "Separate profile for claude.ai (own cookies + TZ=$($netRep.RecommendedTimezone) + WebRTC UDP block)"
         )
     }
     if (-not $cfgAudit.Healthy) {
-        Write-AegisBadge -Status 'active' -Label 'Config Hygiene' -Detail (
-            Select-Text 'Восстановить проверку TLS и безопасные HTTPS MCP в settings.json' 'Re-enable TLS verification & upgrade verified HTTPS MCP URLs'
+        Write-AegisBadge -Status 'active' -Label (Select-Text 'Исправление настроек' 'Settings repair') -Detail (
+            Select-Text 'Восстановить проверку TLS и безопасные HTTPS-адреса MCP в settings.json' 'Re-enable TLS verification and upgrade verified HTTPS MCP URLs in settings.json'
         )
     }
 
     if (-not $netRep.RouteVerified) {
         Write-Host ''
-        Write-AegisLine (Select-Text '  ⚠ Внимание: маршрут к api.anthropic.com сейчас заблокирован или недоступен! Проверьте ваш VPN перед входом.' '  ⚠ Warning: route to api.anthropic.com is currently blocked or unreachable! Check your VPN before signing in.') 'warn'
+        Write-AegisNote (Select-Text 'Маршрут к api.anthropic.com сейчас заблокирован или недоступен. Проверьте VPN перед входом в аккаунт.' 'The route to api.anthropic.com is currently blocked or unreachable. Check your VPN before signing in.') 'warn' 'warn'
     }
 
     $makeShortcut = [bool]$DesktopShortcut
@@ -427,34 +513,34 @@ function Invoke-ActionRepair {
 
     if ($InteractiveMode -and -not $Apply) {
         $confirmed = Read-AegisConfirm `
-            -PromptRu 'Применить защиту (с созданием точки отката Backup)?' `
-            -PromptEn 'Apply protection now (creates a transactional Backup)?' `
+            -PromptRu 'Применить защиту (будет создана резервная копия)?' `
+            -PromptEn 'Apply protection now (a backup will be created)?' `
             -DefaultYes $true
         if (-not $confirmed) {
-            Write-AegisLine (Select-Text '  Отменено без изменений.' '  Canceled without changes.') 'muted'
+            Write-AegisLine (Select-Text '  Отменено, изменения не внесены.' '  Canceled, nothing was changed.') 'muted'
             return 0
         }
         if ($deskInfo.Installed -and -not $makeShortcut) {
             $makeShortcut = Read-AegisConfirm `
                 -PromptRu 'Создать ярлык «Claude (Aegis Protected)» на Рабочем столе?' `
-                -PromptEn 'Create a "Claude (Aegis Protected)" shortcut on your Desktop?' `
+                -PromptEn 'Create a "Claude (Aegis Protected)" shortcut on the Desktop?' `
                 -DefaultYes $true
         }
         if ($brInfo.Found -and -not $makeBrowserShortcut) {
             $makeBrowserShortcut = Read-AegisConfirm `
-                -PromptRu "Создать отдельный ярлык «Claude Web (Aegis Browser)» ($($brInfo.Name)) для чистого входа в claude.ai?" `
-                -PromptEn "Create a separate 'Claude Web (Aegis Browser)' ($($brInfo.Name)) shortcut on your Desktop?" `
+                -PromptRu "Создать ярлык «Claude Web (Aegis Browser)» ($($brInfo.Name)) для входа в claude.ai?" `
+                -PromptEn "Create a ""Claude Web (Aegis Browser)"" ($($brInfo.Name)) shortcut for claude.ai?" `
                 -DefaultYes $true
         }
         if (-not $ntStatus.NtpHealthy -and -not $ntStatus.PolicyBlocked) {
             $fixNtp = Read-AegisConfirm `
-                -PromptRu 'Включить системную синхронизацию времени NTP (потребуется окно UAC)?' `
-                -PromptEn 'Enable Windows NTP time sync (requires Administrator UAC prompt)?' `
+                -PromptRu 'Включить синхронизацию времени Windows (потребуется подтверждение администратора)?' `
+                -PromptEn 'Enable Windows time sync (requires an Administrator prompt)?' `
                 -DefaultYes $false
         }
     } elseif (-not $Apply) {
         Write-Host ''
-        Write-AegisLine (Select-Text '  Режим PREVIEW: ничего не изменено. Передайте -Apply для записи.' '  PREVIEW mode: nothing modified. Pass -Apply to commit changes.') 'info'
+        Write-AegisNote (Select-Text 'Режим просмотра: ничего не изменено. Добавьте -Apply, чтобы применить.' 'Preview mode: nothing changed. Add -Apply to commit the changes.') 'info' 'info'
         return 0
     }
 
@@ -472,26 +558,26 @@ function Invoke-ActionRepair {
     if ($fixNtp) {
         $ntpRes = Repair-AegisNetworkTime -BackupSession $session -NoElevationPrompt:($Apply -and $Force)
         if ($ntpRes.Ok) {
-            Write-AegisBadge -Status 'ok' -Label 'NTP Sync' -Detail (Select-Text 'Синхронизация времени включена' 'Windows NTP synchronization enabled')
+            Write-AegisBadge -Status 'ok' -Label (Select-Text 'Синхронизация времени' 'Time sync') -Detail (Select-Text 'Включена' 'Enabled')
         }
     }
 
     $manifestFile = Complete-AegisBackupSession -Session $session
 
-    Write-AegisSection (Select-Text 'Готово' 'Protection Applied')
-    Write-AegisBadge -Status 'ok' -Label 'Backup ID' -Detail $session.Id
-    Write-AegisBadge -Status 'ok' -Label 'Runtime Profile' -Detail "$($rtResult.ProfilePath) (TZ=$($rtResult.Timezone), $($rtResult.NetworkPolicy))"
+    Write-AegisSection (Select-Text 'Готово' 'Done')
+    Write-AegisBadge -Status 'ok' -Label (Select-Text 'Резервная копия' 'Backup') -Detail $session.Id
+    Write-AegisBadge -Status 'ok' -Label 'Runtime Profile' -Detail "$($rtResult.ProfilePath) (TZ=$($rtResult.Timezone), $(Format-AegisRouteName $rtResult.NetworkPolicy))"
     if ($rtResult.PathUpdated) {
-        Write-AegisBadge -Status 'ok' -Label 'User PATH' -Detail (Select-Text 'Обновлён в HKCU\Environment (перезапустите старые терминалы)' 'Updated in HKCU\Environment (reopen existing terminals)')
+        Write-AegisBadge -Status 'ok' -Label (Select-Text 'PATH пользователя' 'User PATH') -Detail (Select-Text 'Обновлён (перезапустите открытые терминалы)' 'Updated (reopen existing terminals)')
     }
     if (-not [string]::IsNullOrWhiteSpace($rtResult.DesktopShortcut)) {
-        Write-AegisBadge -Status 'ok' -Label 'Desktop Shortcut' -Detail $rtResult.DesktopShortcut
+        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Ярлык Desktop' 'Desktop shortcut') -Detail $rtResult.DesktopShortcut
     }
     if (-not [string]::IsNullOrWhiteSpace($rtResult.BrowserShortcut)) {
-        Write-AegisBadge -Status 'ok' -Label 'Browser Shortcut' -Detail $rtResult.BrowserShortcut
+        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Ярлык браузера' 'Browser shortcut') -Detail $rtResult.BrowserShortcut
     }
     if ($repairedConfigs.Count -gt 0) {
-        Write-AegisBadge -Status 'ok' -Label 'Configs Healed' -Detail ($repairedConfigs -join ', ')
+        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Исправлены настройки' 'Settings repaired') -Detail ($repairedConfigs -join ', ')
     }
     return 0
 }
@@ -501,66 +587,80 @@ function Invoke-ActionRestore {
         [string]$TargetId = 'latest',
         [bool]$InteractiveMode = $false
     )
-    Write-AegisHeader -Subtitle (Select-Text 'Откат изменений из транзакционного бэкапа' 'Restore from Transactional Backup')
+    Write-AegisHeader -Subtitle (Select-Text 'Восстановление из резервной копии' 'Restore from Backup')
     Write-Host ''
 
     $backups = @(Get-AegisBackups)
     if ($backups.Count -eq 0) {
-        Write-AegisBadge -Status 'info' -Label 'Backups' -Detail (Select-Text 'Сохранённых точек отката пока нет' 'No backups found yet')
+        Write-AegisBadge -Status 'info' -Label (Select-Text 'Резервные копии' 'Backups') -Detail (Select-Text 'Резервных копий пока нет — они создаются при включении защиты [2]' 'No backups yet — they are created when you enable protection [2]')
         return 0
     }
 
     $chosenId = $TargetId
     if ($InteractiveMode -and ($TargetId -eq 'latest' -or [string]::IsNullOrWhiteSpace($TargetId))) {
-        Write-AegisSection (Select-Text 'Доступные точки отката' 'Available Backups')
-        $maxShow = [Math]::Min(5, $backups.Count)
+        Write-AegisSection (Select-Text 'Доступные резервные копии' 'Available backups')
+        $maxShow = [Math]::Min(9, $backups.Count)
         for ($i = 0; $i -lt $maxShow; $i++) {
             $b = $backups[$i]
-            Write-AegisLine ("  [$($i + 1)] $($b.Id)  ($($b.CreatedAt) · $($b.Reason))") $(if ($i -eq 0) { 'accentB' } else { 'default' })
+            $entries = @(Get-AegisProp $b.Manifest 'entries' @())
+            $files = Format-AegisCount $entries.Count 'файл' 'файла' 'файлов' 'file' 'files'
+            $latest = if ($i -eq 0) { Select-Text ' · последняя' ' · latest' } else { '' }
+            $line = "  [$($i + 1)] $(Format-AegisLocalTime $b.CreatedAt) · $(Get-AegisBackupReasonText $b.Reason) · $files$latest"
+            Write-AegisLine $line $(if ($i -eq 0) { 'accentB' } else { 'default' })
         }
-        $chosenId = $backups[0].Id
+        if ($backups.Count -gt $maxShow) {
+            Write-AegisLine (Select-Text "      … и ещё $($backups.Count - $maxShow) (используйте -Restore <ID>)" "      … and $($backups.Count - $maxShow) more (use -Restore <ID>)") 'muted'
+        }
+        $idx = Read-AegisIndex -Count $backups.Count -Default 0
+        if ($idx -lt 0) {
+            Write-AegisLine (Select-Text '  Отменено, изменения не внесены.' '  Canceled, nothing was changed.') 'muted'
+            return 0
+        }
+        $chosenId = $backups[$idx].Id
     }
 
     $preview = Restore-AegisBackup -BackupId $chosenId -Force:$Force
     if (-not $preview.Ok) {
-        Write-AegisBadge -Status 'err' -Label 'Restore Check' -Detail $preview.Error
+        Write-AegisBadge -Status 'err' -Label (Select-Text 'Проверка копии' 'Backup check') -Detail (Format-AegisRestoreError $preview.Error)
         return 2
     }
 
-    Write-AegisBadge -Status 'info' -Label (Select-Text 'Выбран бэкап' 'Selected Backup') -Detail "$($preview.Target.Id) ($($preview.Target.CreatedAt))"
+    Write-Host ''
+    Write-AegisBadge -Status 'info' -Label (Select-Text 'Резервная копия' 'Backup') -Detail "$(Format-AegisLocalTime $preview.Target.CreatedAt) · $(Get-AegisBackupReasonText $preview.Target.Reason) · $($preview.Target.Id)"
     foreach ($f in $preview.RestoredFiles) {
-        Write-AegisLine "      · File: $f" 'muted'
+        Write-AegisDetailLine ((Select-Text 'Файл: ' 'File: ') + $f)
     }
     foreach ($s in $preview.RestoredStates) {
-        Write-AegisLine "      · State: $s" 'muted'
+        Write-AegisDetailLine ((Select-Text 'Состояние: ' 'State: ') + $s)
     }
 
     $doApply = [bool]$Apply
     if ($InteractiveMode -and -not $Apply) {
         $doApply = Read-AegisConfirm `
-            -PromptRu 'Восстановить эти файлы и системный PATH из выбранного бэкапа?' `
-            -PromptEn 'Restore these files and user PATH from the selected backup?' `
+            -PromptRu 'Восстановить эти файлы и PATH пользователя из выбранной копии?' `
+            -PromptEn 'Restore these files and the user PATH from this backup?' `
             -DefaultYes $false
     }
 
     if (-not $doApply) {
-        Write-AegisLine (Select-Text '  Откат не применён (режим просмотра).' '  Restore not applied (preview mode).') 'muted'
+        Write-AegisLine (Select-Text '  Восстановление не выполнено (режим просмотра).' '  Restore not applied (preview mode).') 'muted'
         return 0
     }
 
     $res = Restore-AegisBackup -BackupId $chosenId -Apply -Force:$Force
     if ($res.Ok) {
-        Write-AegisBadge -Status 'ok' -Label 'Restore' -Detail (Select-Text 'Исходное состояние успешно восстановлено!' 'Original state successfully restored!')
+        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Восстановление' 'Restore') -Detail (Select-Text 'Исходное состояние успешно восстановлено.' 'The original state was restored successfully.')
         return 0
     }
-    Write-AegisBadge -Status 'err' -Label 'Restore' -Detail $res.Error
+    Write-AegisBadge -Status 'err' -Label (Select-Text 'Восстановление' 'Restore') -Detail (Format-AegisRestoreError $res.Error)
     return 2
 }
 
 function Invoke-ActionResetIdentity {
+    param([bool]$FromMenu = $false)
     $resetScript = Join-Path $PSScriptRoot 'Reset-ClaudeIdentity.ps1'
     if (-not (Test-Path -LiteralPath $resetScript -PathType Leaf)) {
-        Write-AegisBadge -Status 'err' -Label 'Reset Identity' -Detail "Missing $resetScript"
+        Write-AegisBadge -Status 'err' -Label (Select-Text 'Сброс идентификаторов' 'Identifier reset') -Detail ((Select-Text 'Не найден файл ' 'Missing file ') + $resetScript)
         return 1
     }
     $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -570,11 +670,19 @@ function Invoke-ActionResetIdentity {
     [void]$childArgs.Add('Bypass')
     [void]$childArgs.Add('-File')
     [void]$childArgs.Add($resetScript)
+    [void]$childArgs.Add('-Lang')
+    [void]$childArgs.Add((Get-AegisLang))
     if ($Apply) { [void]$childArgs.Add('-Apply') }
     if ($Force) { [void]$childArgs.Add('-Force') }
 
-    & $psExe @childArgs
-    return $LASTEXITCODE
+    $prevFlag = $env:AEGIS_FROM_MENU
+    if ($FromMenu) { $env:AEGIS_FROM_MENU = '1' }
+    try {
+        & $psExe @childArgs
+        return $LASTEXITCODE
+    } finally {
+        $env:AEGIS_FROM_MENU = $prevFlag
+    }
 }
 
 function Invoke-ActionLaunchDesktop {
@@ -584,8 +692,8 @@ function Invoke-ActionLaunchDesktop {
     if ($res.Ok) {
         Write-AegisBadge -Status 'ok' -Label 'Claude Desktop' -Detail (
             Select-Text `
-                "Запущен с изоляцией TZ/Locale и защитой WebRTC UDP ($($res.Path))" `
-                "Launched with TZ/Locale isolation & WebRTC UDP leak protection ($($res.Path))"
+                "Запущен с изоляцией часового пояса и локали и защитой WebRTC UDP ($($res.Path))" `
+                "Launched with timezone/locale isolation and WebRTC UDP protection ($($res.Path))"
         )
         return 0
     }
@@ -596,24 +704,25 @@ function Invoke-ActionLaunchDesktop {
 }
 
 function Invoke-ActionLaunchBrowser {
-    Write-AegisHeader -Subtitle (Select-Text 'Чистый изолированный браузер для Claude' 'Clean Isolated Browser for Claude')
+    Write-AegisHeader -Subtitle (Select-Text 'Изолированный браузер для Claude' 'Isolated Browser for Claude')
     Write-Host ''
     $res = Start-AegisProtectedBrowser -Url $BrowserUrl
     if ($res.Ok) {
         Write-AegisBadge -Status 'ok' -Label "Aegis Browser ($($res.Browser))" -Detail (
             Select-Text `
-                "Открыт с изолированными cookies/LocalStorage, TZ и защитой WebRTC UDP ($($res.Path))" `
-                "Launched with isolated cookies/LocalStorage, TZ & WebRTC UDP guard ($($res.Path))"
+                "Открыт с отдельными cookies и LocalStorage, часовым поясом VPN и защитой WebRTC UDP ($($res.Path))" `
+                "Opened with separate cookies/LocalStorage, VPN timezone and WebRTC UDP guard ($($res.Path))"
         )
-        Write-AegisLine (
+        Write-Host ''
+        Write-AegisNote (
             Select-Text `
-                '  ℹ Авторизуйтесь на claude.ai или откройте здесь ссылку OAuth из приложения Claude. При сбросе идентификаторов [5] этот профиль очищается автоматически, не затрагивая ваш основной браузер.' `
-                '  ℹ Sign in to claude.ai or paste OAuth links here. Running ID Reset [5] wipes this profile automatically without touching your personal browser.'
-        ) 'muted'
+                'Авторизуйтесь на claude.ai или откройте здесь ссылку OAuth из приложения Claude. При сбросе идентификаторов [5] этот профиль очищается автоматически, основной браузер не затрагивается.' `
+                'Sign in to claude.ai or open OAuth links from the Claude app here. Reset [5] wipes this profile automatically; your main browser is not affected.'
+        )
         return 0
     }
     Write-AegisBadge -Status 'err' -Label 'Aegis Browser' -Detail (
-        Select-Text 'На компьютере не найден Chrome, Edge, Brave, Vivaldi или Яндекс.Браузер.' 'No Chromium-based browser (Chrome, Edge, Brave, Vivaldi) found.'
+        Select-Text 'Не найден Chrome, Edge, Brave, Vivaldi или Яндекс.Браузер.' 'No Chromium-based browser found (Chrome, Edge, Brave, Vivaldi, Yandex).'
     )
     return 1
 }
@@ -647,44 +756,43 @@ if ($LaunchBrowser) {
 
 # ---- Interactive TUI Loop ---------------------------------------------------
 
-$currentIndex = 0
-while ($true) {
-    $menuItems = @(
+function Get-AegisMenuItems {
+    return @(
         [PSCustomObject]@{
             Id    = 'check'
             Key   = '1'
-            Label = (Select-Text 'Полная диагностика сети, утечек и среды' 'Full Network, Leak & Environment Diagnostic')
-            Hint  = (Select-Text 'Проверяет api.anthropic.com, IPv6, UDP STUN, DNS, ASN и конфиги без изменений на диске' 'Read-only check of Anthropic route, IPv6, UDP STUN, DNS, ASN reputation & configs')
+            Label = (Select-Text 'Полная диагностика сети, утечек и среды' 'Full network, leak & environment check')
+            Hint  = (Select-Text 'Проверяет маршрут к Anthropic, IPv6, UDP STUN, DNS, ASN и конфигурацию без изменений в системе' 'Checks the Anthropic route, IPv6, UDP STUN, DNS, ASN and configs without changing anything')
         },
         [PSCustomObject]@{
             Id    = 'repair'
             Key   = '2'
-            Label = (Select-Text 'Включить защиту среды и создать ярлыки (Runtime Guard)' 'Enable Runtime Guard & Create Shortcuts')
-            Hint  = (Select-Text 'Изолирует TZ/прокси для CLI, создаёт защищённые ярлыки Claude Desktop и чистого браузера' 'Isolates TZ/proxy for CLI and creates protected shortcuts for Claude Desktop & Web Browser')
+            Label = (Select-Text 'Включить защиту среды и создать ярлыки (Runtime Guard)' 'Enable Runtime Guard & create shortcuts')
+            Hint  = (Select-Text 'Изолирует часовой пояс и прокси для CLI, создаёт защищённые ярлыки Claude Desktop и браузера' 'Isolates timezone and proxy for the CLI, creates protected Claude Desktop and browser shortcuts')
         },
         [PSCustomObject]@{
             Id    = 'desktop'
             Key   = '3'
-            Label = (Select-Text 'Запустить Claude Desktop в защищённом режиме' 'Launch Claude Desktop (Protected Mode)')
-            Hint  = (Select-Text 'Открывает приложение с подменой часового пояса и блокировкой утечки WebRTC UDP' 'Starts Claude Desktop with masked timezone and WebRTC non-proxied UDP disabled')
+            Label = (Select-Text 'Запустить Claude Desktop в защищённом режиме' 'Launch Claude Desktop in protected mode')
+            Hint  = (Select-Text 'Часовой пояс региона VPN и блокировка утечки WebRTC UDP' 'VPN-matched timezone and WebRTC UDP leak block')
         },
         [PSCustomObject]@{
             Id    = 'browser'
             Key   = '4'
-            Label = (Select-Text 'Открыть чистый изолированный браузер для Claude (claude.ai)' 'Open Clean Isolated Browser for Claude (claude.ai)')
-            Hint  = (Select-Text 'Отдельный профиль без куки и ajs_anonymous_id вашего личного браузера (очищается при сбросе ID)' 'Isolated profile free of personal browser cookies/ajs_anonymous_id (wiped on ID reset)')
+            Label = (Select-Text 'Открыть изолированный браузер для claude.ai' 'Open isolated browser for claude.ai')
+            Hint  = (Select-Text 'Отдельный профиль без cookies основного браузера; очищается при сбросе [5]' 'Separate profile without your main browser cookies; wiped by reset [5]')
         },
         [PSCustomObject]@{
             Id    = 'reset'
             Key   = '5'
-            Label = (Select-Text 'Сбросить локальные идентификаторы Claude (+ профиль Aegis-браузера)' 'Reset Local Claude Identifiers (+ Aegis Browser Profile)')
-            Hint  = (Select-Text 'Удаляет machineID, ant-did, соли и куки Aegis-браузера. Диалоги и MEMORY.md остаются!' 'Clears machineID, ant-did, salts & Aegis browser cookies. Local chats & MEMORY.md stay!')
+            Label = (Select-Text 'Сбросить локальные идентификаторы Claude' 'Reset local Claude identifiers')
+            Hint  = (Select-Text 'Удаляет machineID, ant-did, соли телеметрии и профиль браузера Aegis. Диалоги и MEMORY.md сохраняются' 'Removes machineID, ant-did, telemetry salts and the Aegis browser profile. Chats and MEMORY.md are kept')
         },
         [PSCustomObject]@{
             Id    = 'restore'
             Key   = '6'
-            Label = (Select-Text 'Откатить изменения из бэкапа (Restore)' 'Restore from Transactional Backup')
-            Hint  = (Select-Text 'Возвращает исходный PATH, settings.json и удаляет обёртки по SHA-256 манифесту' 'Restores user PATH and config files verified by SHA-256 backup manifest')
+            Label = (Select-Text 'Восстановить из резервной копии (Restore)' 'Restore from backup')
+            Hint  = (Select-Text 'Возвращает исходный PATH и файлы настроек с проверкой SHA-256' 'Restores the original PATH and config files (SHA-256 verified)')
         },
         [PSCustomObject]@{
             Id    = 'quit'
@@ -693,7 +801,11 @@ while ($true) {
             Hint  = ''
         }
     )
+}
 
+$currentIndex = 0
+while ($true) {
+    $menuItems = Get-AegisMenuItems
     $choice = Read-AegisMenuChoice -Items $menuItems -DefaultIndex $currentIndex -RenderDashboard ${function:Render-AegisDashboard}
     switch ($choice) {
         'lang' {
@@ -726,7 +838,8 @@ while ($true) {
         'reset' {
             $currentIndex = 4
             try { Clear-Host } catch {}
-            [void](Invoke-ActionResetIdentity)
+            [void](Invoke-ActionResetIdentity -FromMenu $true)
+            Wait-AegisKey
         }
         'restore' {
             $currentIndex = 5

@@ -8,8 +8,9 @@
 #   bash macos/aegis-claude.command                                  # Interactive TUI
 #   bash macos/aegis-claude.command --check --network                # Read-only check
 #   bash macos/aegis-claude.command --check --network --json         # JSON report (IP suppressed)
-#   bash macos/aegis-claude.command --repair --network --apply       # Enable Runtime Guard & hygiene
-#   bash macos/aegis-claude.command --restore latest --apply         # Rollback via SHA-256 manifest
+#   bash macos/aegis-claude.command --repair --network --apply       # Enable Runtime Guard & fix configs
+#   bash macos/aegis-claude.command --restore latest --apply         # Restore via SHA-256 manifest
+#   bash macos/aegis-claude.command --lang en                        # UI language (ru|en)
 
 set -u
 
@@ -89,174 +90,352 @@ done
 
 init_lang "$REQ_LANG"
 
+# ---- Small presentation helpers ---------------------------------------------
+
+upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]'; }
+
+join_dot() {
+  # join_dot <part> [part...]: joins the non-empty parts with " · "
+  local out="" p
+  for p in "$@"; do
+    [ -n "$p" ] || continue
+    if [ -z "$out" ]; then out="$p"; else out="$out · $p"; fi
+  done
+  printf '%s' "$out"
+}
+
+profile_field() {
+  # Reads a string field from our own runtime/profile.json (cheap sed path, JXA/Python fallback)
+  local f="$RUNTIME_DIR/profile.json" v=""
+  if [ ! -f "$f" ] || [ -L "$f" ]; then
+    printf ''
+    return 0
+  fi
+  v="$(sed -n "s/^[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$f" 2>/dev/null | head -n 1)"
+  [ -n "$v" ] || v="$(run_js_or_py_json_get "$f" "$1")"
+  printf '%s' "$v"
+}
+
+runtime_bin_in_path() {
+  case ":${PATH:-}:" in
+    *":$RUNTIME_BIN:"*) return 0 ;;
+  esac
+  return 1
+}
+
+CFG_H_DESC=""
+CFG_H_FILE=""
+cfg_issue_human() {
+  # cfg_issue_human <code> <message>: sets CFG_H_DESC (translated) and CFG_H_FILE (source path)
+  local code="$1" msg="$2" desc paren="" name="" rest var src
+  case "$code" in
+    claude.base_url_suspicious) msg="${msg% — risk of session/code interception}" ;;
+  esac
+  desc="$msg"
+  CFG_H_FILE=""
+  case "$code" in
+    config.symlink|config.too_large)
+      CFG_H_FILE="${msg#*: }"; desc="${msg%%: *}" ;;
+    config.permissions)
+      rest="${msg#* on }"; CFG_H_FILE="${rest% (will chmod go-w)}"; desc="Group/world writable permissions (will chmod go-w)" ;;
+    configuration.endpoint_credentials)
+      rest="${msg#Embedded credentials in }"; var="${rest%% \(*}"; src="${rest#* \(}"; src="${src%\)}"
+      CFG_H_FILE="$src"; desc="Embedded credentials in $var" ;;
+    settings.process_tls_disabled) ;;
+    *)
+      case "$msg" in
+        *" in "*) CFG_H_FILE="${msg##* in }"; desc="${msg% in *}" ;;
+      esac
+      ;;
+  esac
+  case "$desc" in
+    *"("*")"*) paren="${desc#*\(}"; paren="${paren%\)*}" ;;
+  esac
+  case "$desc" in
+    *\"*\"*) name="${desc#*\"}"; name="${name%%\"*}" ;;
+  esac
+  CFG_H_DESC="$desc"
+  if [ "$code" = "claude.base_url_suspicious" ]; then
+    CFG_H_DESC="$desc — risk of session/code interception"
+  fi
+  [ "$UI_LANG" = "ru" ] || return 0
+  case "$code" in
+    settings.tls_disabled)         CFG_H_DESC="Проверка TLS отключена (NODE_TLS_REJECT_UNAUTHORIZED=0)" ;;
+    settings.process_tls_disabled) CFG_H_DESC="NODE_TLS_REJECT_UNAUTHORIZED=0 в окружении текущего процесса" ;;
+    mcp.auto_approve_all)          CFG_H_DESC="Все MCP-серверы проекта одобряются автоматически (enableAllProjectMcpServers=true)" ;;
+    settings.hooks_disabled)       CFG_H_DESC="Все хуки отключены (disableAllHooks=true)" ;;
+    settings.overbroad_allow)      CFG_H_DESC="Слишком широкое разрешение ($paren)" ;;
+    settings.permissions_bypassed) CFG_H_DESC="Включён режим bypassPermissions" ;;
+    mcp.dynamic_command)           CFG_H_DESC="MCP-сервер «$name» запускает динамическую команду shell/eval" ;;
+    mcp.broad_filesystem_scope)    CFG_H_DESC="MCP-сервер файловой системы «$name» открывает слишком широкий доступ ($paren)" ;;
+    mcp.insecure_http)             CFG_H_DESC="MCP-сервер «$name» использует незашифрованный HTTP ($paren)" ;;
+    config.invalid_json)           CFG_H_DESC="Некорректный JSON" ;;
+    config.symlink)                CFG_H_DESC="Файл настроек — символическая ссылка, пропущен" ;;
+    config.too_large)              CFG_H_DESC="Файл настроек больше 4 МБ, пропущен" ;;
+    config.permissions)            CFG_H_DESC="Файл доступен для записи группе или всем (будет выполнено chmod go-w)" ;;
+    configuration.endpoint_invalid)
+      var="${desc#Malformed }"; var="${var% URL}"
+      CFG_H_DESC="Некорректный адрес в $var" ;;
+    configuration.endpoint_credentials)
+      CFG_H_DESC="В адрес $var встроены учётные данные" ;;
+    configuration.endpoint_insecure) CFG_H_DESC="Незашифрованный HTTP-адрес API ($paren)" ;;
+    claude.base_url_suspicious)    CFG_H_DESC="Подозрительный публичный ретранслятор ($paren) — риск перехвата сессии и кода" ;;
+    claude.custom_relay)           CFG_H_DESC="Собственный HTTPS-ретранслятор API ($paren)" ;;
+    shell.anthropic_env)           CFG_H_DESC="Переопределён ANTHROPIC_BASE_URL" ;;
+  esac
+  return 0
+}
+
+# ---- Reports ----------------------------------------------------------------
+
 render_network_report() {
-  ui_section "$(tr_text "Сетевой выход и доступность Anthropic" "Network Egress & Anthropic Route")"
+  local lbl route_up where
+  route_up="$(upper "$NET_ROUTE")"
+  where="$NET_COUNTRY"
+  [ -n "$NET_COLO" ] && where="$where ($NET_COLO)"
+
+  ui_section "$(tr_text "Сеть и доступность Anthropic" "Network & Anthropic Route")"
+  lbl="$(tr_text "Маршрут к Anthropic" "Anthropic route")"
   if [ "$NET_VERIFIED" -eq 1 ]; then
-    ui_badge ok "$(tr_text "Маршрут к Anthropic" "Anthropic API Route")" \
-      "$(tr_text "Разрешён" "Allowed") ($NET_ANTHROPIC_DETAIL) · $(printf '%s' "$NET_ROUTE" | tr '[:lower:]' '[:upper:]') · $NET_COUNTRY ($NET_COLO) · IP: $NET_MASKED_IP"
+    ui_badge ok "$lbl" "$(tr_text "Доступен" "Allowed") ($NET_ANTHROPIC_DETAIL) · $(join_dot "$route_up" "$where" "IP: $NET_MASKED_IP")"
   else
-    ui_badge err "$(tr_text "Маршрут к Anthropic" "Anthropic API Route")" \
-      "$(tr_text "Заблокирован / Недоступен" "Blocked / Unreachable") ($NET_ANTHROPIC_DETAIL · Direct: $NET_DIRECT_DETAIL · System: $NET_SYSTEM_DETAIL)"
+    local sys_d="$NET_SYSTEM_DETAIL" st_txt
+    [ "$sys_d" = "not_configured" ] && sys_d="$(tr_text "не настроен" "not configured")"
+    case "$NET_ANTHROPIC_DETAIL" in
+      *403*)    st_txt="$(tr_text "Заблокирован" "Blocked")" ;;
+      *" 000"*) st_txt="$(tr_text "Недоступен" "Unreachable")" ;;
+      *)        st_txt="$(tr_text "Заблокирован или недоступен" "Blocked or unreachable")" ;;
+    esac
+    ui_badge err "$lbl" "$st_txt ($NET_ANTHROPIC_DETAIL · $(tr_text "напрямую" "direct"): $NET_DIRECT_DETAIL · $(tr_text "системный прокси" "system proxy"): $sys_d)"
+    ui_advice_tr "Маршрут к Anthropic заблокирован или недоступен" "The Anthropic route is blocked or unreachable" \
+      "Смените сервер VPN и повторите проверку [1]" "Switch VPN server and re-run check [1]"
   fi
 
   if [ "$NET_PROXY_SPLIT" -eq 1 ]; then
-    ui_badge warn "$(tr_text "Режим VPN / Прокси" "VPN / Proxy Mode")" \
-      "$(tr_text "Прокси-режим без TUN (обязательна изоляция System!)" "Proxy-only split without TUN (System policy required!)")"
+    ui_badge warn "$(tr_text "Режим VPN" "VPN mode")" \
+      "$(tr_text "Только системный прокси, без TUN — Claude нужен маршрут SYSTEM" "System proxy only, no TUN — Claude needs the SYSTEM route")"
+    ui_advice_tr "VPN работает только как системный прокси" "The VPN works only as a system proxy" \
+      "Включите защиту среды [2] — она направит Claude через системный прокси" "Enable Runtime Guard [2] to route Claude via the system proxy"
   elif [ "$SYS_PROXY_PAC_ONLY" -eq 1 ]; then
-    ui_badge warn "macOS PAC Proxy" \
-      "$(tr_text "Включён только PAC Auto-Config — CLI без поддержки PAC пойдут напрямую" "PAC-only proxy active — CLI tools without PAC support bypass it")"
+    ui_badge warn "$(tr_text "PAC-прокси macOS" "macOS PAC proxy")" \
+      "$(tr_text "Включена только автонастройка PAC — CLI без поддержки PAC идут напрямую" "PAC-only proxy — CLI tools without PAC support bypass it")"
+    ui_advice_tr "Включена только автонастройка прокси (PAC)" "Only a PAC auto-config proxy is set" \
+      "Включите в VPN режим TUN или ручной HTTP-прокси" "Enable TUN mode or a manual HTTP proxy in your VPN"
   elif [ "$SYS_PROXY_CFG" -eq 1 ]; then
-    ui_badge info "$(tr_text "Системный прокси" "System Proxy")" "$SYS_PROXY_DISPLAY"
+    ui_badge info "$(tr_text "Системный прокси" "System proxy")" "$SYS_PROXY_DISPLAY"
   fi
 
   if [ "$NET_DISAGREE" -eq 1 ]; then
-    ui_badge warn "$(tr_text "Сверка региона" "Region Consistency")" \
-      "Cloudflare=$NET_COUNTRY != GeoIP=$NET_GEO_COUNTRY (split-routing! Fallback TZ=UTC)"
+    ui_badge warn "$(tr_text "Сверка региона" "Region check")" \
+      "Cloudflare: $NET_COUNTRY ≠ GeoIP: $NET_GEO_COUNTRY — $(tr_text "раздельная маршрутизация, используется TZ=UTC" "split routing, falling back to TZ=UTC")"
+    ui_advice_tr "Регион Cloudflare и GeoIP не совпадают" "Cloudflare and GeoIP regions differ" \
+      "Проверьте правила раздельной маршрутизации в клиенте VPN" "Check split-routing rules in your VPN client"
   else
-    ui_badge ok "$(tr_text "Профиль региона" "Regional Profile")" "TZ=$NET_TZ · Locale=$NET_LOCALE"
+    ui_badge ok "$(tr_text "Профиль региона" "Regional profile")" "TZ=$NET_TZ · $(tr_text "локаль" "locale") $NET_LOCALE"
   fi
 
-  local asn_label="${NET_ASN}${NET_ORG:+ $NET_ORG}"
+  local asn_label="${NET_ASN}${NET_ORG:+ $NET_ORG}" rep_lbl
+  rep_lbl="$(tr_text "Репутация IP / ASN" "IP / ASN reputation")"
   if [ "$NET_IS_TOR" -eq 1 ] || [ "$NET_IS_ABUSER" -eq 1 ]; then
-    ui_badge err "$(tr_text "Репутация IP / ASN" "IP / ASN Reputation")" \
-      "$(tr_text "Высокий риск блокировки (Tor / Abuse)" "High ban risk (Tor / Abuser)")${asn_label:+ · $asn_label}"
+    ui_badge err "$rep_lbl" "$(tr_text "Высокий риск блокировки (Tor / abuse)" "High ban risk (Tor / abuse)")${asn_label:+ · $asn_label}"
+    ui_advice_tr "IP-адрес отмечен как Tor / abuse" "The IP address is flagged as Tor / abuse" \
+      "Смените сервер VPN" "Switch VPN server"
   elif [ "$NET_TYPE" = "datacenter" ]; then
-    ui_badge warn "$(tr_text "Репутация IP / ASN" "IP / ASN Reputation")" \
-      "$(tr_text "Хостинг / Дата-центр — резидентский ISP безопаснее" "Datacenter / Hosting — residential ISP is safer")${asn_label:+ · $asn_label}"
-  elif [ "$NET_TYPE" = "isp" ] || [ "$NET_TYPE" = "mobile" ]; then
-    ui_badge ok "$(tr_text "Репутация IP / ASN" "IP / ASN Reputation")" \
-      "$(tr_text "Чистый тип сети" "Clean network type") ($(printf '%s' "$NET_TYPE" | tr '[:lower:]' '[:upper:]'))${asn_label:+ · $asn_label}"
+    ui_badge warn "$rep_lbl" "$(tr_text "IP-адрес дата-центра — резидентный IP надёжнее" "Datacenter IP — a residential IP is safer")${asn_label:+ · $asn_label}"
+    ui_advice_tr "IP-адрес принадлежит дата-центру" "The IP address belongs to a datacenter" \
+      "По возможности используйте резидентный IP" "Prefer a residential IP if possible"
+  elif [ "$NET_TYPE" = "isp" ]; then
+    ui_badge ok "$rep_lbl" "$(tr_text "Резидентный провайдер" "Residential ISP")${asn_label:+ · $asn_label}"
+  elif [ "$NET_TYPE" = "mobile" ]; then
+    ui_badge ok "$rep_lbl" "$(tr_text "Мобильный оператор" "Mobile carrier")${asn_label:+ · $asn_label}"
   else
-    ui_badge muted "$(tr_text "Репутация IP / ASN" "IP / ASN Reputation")" "$(tr_text "Не удалось определить ASN" "ASN lookup unavailable")"
+    ui_badge muted "$rep_lbl" "$(tr_text "Не удалось определить ASN" "ASN lookup unavailable")"
   fi
 
+  local stab_lbl
+  stab_lbl="$(tr_text "Стабильность IP" "IP stability")"
   case "$NET_STABILITY" in
     same_egress_as_previous_observation)
-      ui_badge ok "$(tr_text "Стабильность IP" "Egress Stability")" "$(tr_text "IP стабилен с прошлой проверки" "Same egress IP as previous check")"
+      ui_badge ok "$stab_lbl" "$(tr_text "IP-адрес не менялся с прошлой проверки" "Same IP as the previous check")"
       ;;
     egress_changed_since_previous_observation)
-      ui_badge warn "$(tr_text "Стабильность IP" "Egress Stability")" \
-        "$(tr_text "Выходной IP изменился с прошлой проверки" "Egress IP changed since previous check")${NET_PREV_COUNTRY:+ ($NET_PREV_COUNTRY -> $NET_COUNTRY)}"
+      ui_badge warn "$stab_lbl" \
+        "$(tr_text "Выходной IP сменился с прошлой проверки" "Egress IP changed since the previous check")${NET_PREV_COUNTRY:+ ($NET_PREV_COUNTRY → $NET_COUNTRY)}"
+      ui_advice_tr "Выходной IP сменился с прошлой проверки" "The egress IP changed since the previous check" \
+        "Убедитесь, что VPN не переключает серверы автоматически" "Make sure the VPN does not auto-switch servers"
       ;;
     *)
-      ui_badge info "$(tr_text "Стабильность IP" "Egress Stability")" "$(tr_text "Первое наблюдение (сырой IP не пишется на диск)" "First observation (raw IP never stored on disk)")"
+      ui_badge info "$stab_lbl" "$(tr_text "Первая проверка (реальный IP-адрес не сохраняется на диск)" "First check (the real IP address is never stored on disk)")"
       ;;
   esac
 
-  ui_section "$(tr_text "Проверка утечек (IPv6 · UDP WebRTC · DNS)" "Leak Audit (IPv6 · UDP WebRTC · DNS)")"
+  ui_section "$(tr_text "Проверка утечек (IPv6 · UDP WebRTC · DNS)" "Leak check (IPv6 · UDP WebRTC · DNS)")"
   case "$NET_IPV6_STATUS" in
     not_available)
-      ui_badge ok "IPv6 Egress" "$(tr_text "Отключён / не маршрутизируется (утечки нет)" "Not routed (no IPv6 leak)")"
+      ui_badge ok "IPv6" "$(tr_text "Отключён — утечки нет" "Off — no leak")"
       ;;
-    same_as_https|same_country_dualstack)
-      ui_badge ok "IPv6 Egress" "$(tr_text "Совпадает со страной выхода" "Matches egress country") ($NET_IPV6_COUNTRY)"
+    same_as_https)
+      ui_badge ok "IPv6" "$(tr_text "Через VPN" "Via VPN")${NET_IPV6_COUNTRY:+ ($NET_IPV6_COUNTRY)}"
+      ;;
+    same_country_dualstack)
+      ui_badge ok "IPv6" "$(tr_text "Тот же регион" "Same region")${NET_IPV6_COUNTRY:+ ($NET_IPV6_COUNTRY)}"
       ;;
     *)
-      ui_badge err "IPv6 Egress" "$(tr_text "УТЕЧКА IPv6!" "IPv6 LEAK!") ($NET_IPV6_COUNTRY != $NET_COUNTRY)"
+      ui_badge err "IPv6" "$(tr_text "УТЕЧКА IPv6" "IPv6 LEAK") ($NET_IPV6_COUNTRY ≠ $NET_COUNTRY)"
+      ui_advice_tr "Утечка IPv6" "IPv6 leak" \
+        "Отключите IPv6 в системе или включите режим TUN в VPN" "Disable IPv6 or enable TUN mode in your VPN"
       ;;
   esac
 
   case "$NET_STUN_STATUS" in
     not_available)
-      ui_badge ok "UDP / WebRTC (STUN)" "$(tr_text "Прямой UDP закрыт (утечки нет)" "Direct UDP blocked (no leak)")"
+      ui_badge ok "UDP / WebRTC (STUN)" "$(tr_text "Прямой UDP закрыт — утечки нет" "Direct UDP blocked — no leak")"
       ;;
     same_as_https)
-      ui_badge ok "UDP / WebRTC (STUN)" "$(tr_text "Завёрнут в VPN-туннель" "Routed via VPN tunnel") ($NET_STUN_MASKED)"
+      ui_badge ok "UDP / WebRTC (STUN)" "$(tr_text "Через VPN" "Via VPN") ($NET_STUN_MASKED)"
       ;;
     *)
-      ui_badge warn "UDP / WebRTC (STUN)" "$(tr_text "UDP идёт мимо прокси! Запускайте Claude.app через пункт [3]" "UDP bypasses proxy! Launch Claude.app via Protected Mode [3]") ($NET_STUN_MASKED)"
+      ui_badge warn "UDP / WebRTC (STUN)" "$(tr_text "Трафик UDP идёт в обход прокси" "UDP traffic bypasses the proxy") ($NET_STUN_MASKED)"
+      ui_advice_tr "Трафик UDP проходит в обход прокси" "UDP traffic bypasses the proxy" \
+        "Запускайте Claude Desktop через пункт [3]" "Launch Claude Desktop via option [3]"
       ;;
   esac
 
+  local dns_srv
+  dns_srv="$(tr_text "серверов" "servers"): $NET_DNS_SERVERS_COUNT"
   case "$NET_DNS_STATUS" in
     same_country)
-      ui_badge ok "System DNS" "$(tr_text "Резолвер в стране выхода" "Resolver matches egress country") ($NET_DNS_COUNTRY · $NET_DNS_MASKED · scutil:$NET_DNS_SERVERS_COUNT)"
+      ui_badge ok "DNS" "$(tr_text "Совпадает со страной выхода" "Matches the egress country") ($(join_dot "$NET_DNS_COUNTRY" "$NET_DNS_MASKED" "$dns_srv"))"
       ;;
     country_mismatch)
-      ui_badge err "System DNS" "$(tr_text "УТЕЧКА DNS! Резолвер в" "DNS LEAK! Resolver in") $NET_DNS_COUNTRY ($NET_DNS_MASKED)"
+      ui_badge err "DNS" "$(tr_text "УТЕЧКА DNS: резолвер в стране" "DNS LEAK: resolver in") $NET_DNS_COUNTRY ($NET_DNS_MASKED)"
+      ui_advice_tr "Утечка DNS" "DNS leak" \
+        "Включите TUN / Fake-IP или DNS-over-HTTPS в VPN" "Enable TUN / Fake-IP or DNS-over-HTTPS in your VPN"
       ;;
-    different_country_non_blocked|observed)
-      ui_badge info "System DNS" "$(tr_text "Проверен резолвер" "Resolver checked") (${NET_DNS_COUNTRY:+$NET_DNS_COUNTRY · }$NET_DNS_MASKED · scutil:$NET_DNS_SERVERS_COUNT)"
+    different_country_non_blocked)
+      ui_badge info "DNS" "$(tr_text "Глобальный резолвер" "Global resolver") ($(join_dot "$NET_DNS_COUNTRY" "$NET_DNS_MASKED" "$dns_srv"))"
+      ;;
+    observed)
+      ui_badge info "DNS" "$(tr_text "Резолвер проверен" "Resolver verified") ($(join_dot "$NET_DNS_MASKED" "$dns_srv"))"
       ;;
     *)
-      ui_badge muted "System DNS" "$(tr_text "TXT-проверка резолвера недоступна" "Resolver TXT probe unavailable")"
+      ui_badge muted "DNS" "$(tr_text "Проверка резолвера недоступна" "Resolver check unavailable")"
       ;;
   esac
 }
 
 render_local_audit() {
-  ui_section "$(tr_text "Локальная среда macOS, NTP, MCP и конфиги" "Local macOS Environment, NTP, MCP & Configs")"
+  ui_section "$(tr_text "Локальная среда macOS, NTP, MCP и настройки" "Local macOS Environment, NTP, MCP & Settings")"
 
-  local real_cli claude_ver running_cnt
+  local real_cli claude_ver running_cnt has_profile=0
   real_cli="$(discover_macos_target "claude" || true)"
   claude_ver="$(detect_local_claude_version)"
   running_cnt="$(count_running_claude_procs)"
+  [ -f "$RUNTIME_DIR/profile.json" ] && has_profile=1
 
-  if [ -f "$RUNTIME_DIR/profile.json" ]; then
-    local ptz ppol
-    ptz="$(run_js_or_py_json_get "$RUNTIME_DIR/profile.json" "timezone")"
-    ppol="$(run_js_or_py_json_get "$RUNTIME_DIR/profile.json" "network_policy")"
-    ui_badge ok "Runtime Profile (CLI)" "Active · TZ=${ptz:-UTC} · Policy=${ppol:-direct}${claude_ver:+ · Claude v$claude_ver} (procs:$running_cnt)"
+  if [ "$has_profile" -eq 1 ]; then
+    local ptz ppol det
+    ptz="$(profile_field timezone)"
+    ppol="$(profile_field network_policy)"
+    det="$(join_dot "$(tr_text "Включён" "On")" "TZ=${ptz:-UTC}" "$(tr_text "маршрут" "route") $(upper "${ppol:-direct}")" "${claude_ver:+Claude v$claude_ver}" "$(tr_text "процессов" "processes"): $running_cnt")"
+    if [ -x "$RUNTIME_BIN/claude" ] && ! runtime_bin_in_path; then
+      ui_badge warn "Runtime Profile (CLI)" "$det · $(tr_text "не активен в PATH этого терминала" "not active in this terminal's PATH")"
+      ui_advice_tr "Runtime Profile создан, но не активен в PATH" "Runtime Profile exists but is not active in PATH" \
+        "Перезапустите терминал; если не помогло — повторите пункт [2]" "Restart the terminal; if it persists, re-run option [2]"
+    else
+      ui_badge ok "Runtime Profile (CLI)" "$det"
+    fi
   else
-    ui_badge muted "Runtime Profile (CLI)" "$(tr_text "Не включён" "Not enabled")${real_cli:+ · CLI: $real_cli}${claude_ver:+ (v$claude_ver)}"
+    local cli_disp=""
+    [ -n "$real_cli" ] && cli_disp=" · CLI: $(ui_short_path "$real_cli")"
+    ui_badge muted "Runtime Profile (CLI)" "$(tr_text "Не включён" "Not enabled")$cli_disp${claude_ver:+ (v$claude_ver)}"
   fi
 
   if [ -d "/Applications/Claude.app" ] || [ -d "$HOME_DIR/Applications/Claude.app" ]; then
-    local lready="no"
-    [ -x "$RUNTIME_DIR/Launch-ClaudeDesktop.command" ] && lready="yes"
-    ui_badge "$([ "$lready" = "yes" ] && echo ok || echo info)" "Claude.app (Desktop)" \
-      "$(tr_text "Установлен · Защищённый лаунчер:" "Installed · Protected launcher:") $lready"
+    if [ -x "$RUNTIME_DIR/Launch-ClaudeDesktop.command" ]; then
+      ui_badge ok "Claude.app (Desktop)" "$(tr_text "Установлен · защищённый сценарий запуска готов" "Installed · protected launcher ready")"
+    else
+      ui_badge info "Claude.app (Desktop)" "$(tr_text "Установлен · защищённого сценария запуска нет — выберите [2]" "Installed · no protected launcher yet — choose [2]")"
+    fi
   fi
 
   detect_macos_time_and_ntp
+  local ntp_lbl
+  ntp_lbl="$(tr_text "Синхронизация времени" "Time sync (NTP)")"
   case "$MACOS_NTP_STATE" in
-    on|timed_active)
-      ui_badge ok "$(tr_text "Синхронизация NTP" "macOS Clock (NTP)")" "$MACOS_NTP_DETAIL"
+    on)
+      ui_badge ok "$ntp_lbl" "$(tr_text "Включена" "On") (Network Time: On)"
+      ;;
+    timed_active)
+      ui_badge ok "$ntp_lbl" "$(tr_text "Служба com.apple.timed активна" "com.apple.timed service is active")"
       ;;
     off)
-      ui_badge warn "$(tr_text "Синхронизация NTP" "macOS Clock (NTP)")" "$(tr_text "Выключена (Network Time: Off) — может ломать TLS/OAuth" "Disabled (Network Time: Off) — may break TLS/OAuth")"
+      ui_badge warn "$ntp_lbl" "$(tr_text "Выключена (Network Time: Off) — может нарушать TLS и вход в аккаунт" "Off (Network Time: Off) — may break TLS and sign-in")"
+      ui_advice_tr "Синхронизация времени выключена" "Time sync is off" \
+        "Включите синхронизацию времени в настройках системы или через пункт [2]" "Enable time sync in system settings or via option [2]"
+      ;;
+    needs_admin_read)
+      ui_badge info "$ntp_lbl" "$(tr_text "Для проверки нужны права администратора" "Admin rights are required to read this setting")"
       ;;
     *)
-      ui_badge info "$(tr_text "Синхронизация NTP" "macOS Clock (NTP)")" "${MACOS_NTP_DETAIL:-unknown}"
+      ui_badge info "$ntp_lbl" "$(tr_text "Не удалось определить" "Unknown")"
       ;;
   esac
 
+  local tz_lbl tz_val
+  tz_lbl="$(tr_text "Часовой пояс macOS" "macOS timezone")"
+  tz_val="$MACOS_HOST_TZ"
+  [ -n "$tz_val" ] || tz_val="$(tr_text "н/д" "n/a")"
   if [ "$MACOS_TZ_SENSITIVE" -eq 1 ]; then
-    if [ -f "$RUNTIME_DIR/profile.json" ]; then
-      ui_badge info "$(tr_text "Часовой пояс macOS" "macOS Timezone")" "$MACOS_HOST_TZ ($(tr_text "перекрыт в Runtime Profile" "masked by Runtime Profile"))"
+    if [ "$has_profile" -eq 1 ]; then
+      ui_badge info "$tz_lbl" "$tz_val ($(tr_text "скрыт защитой среды" "masked by Runtime Guard"))"
     else
-      ui_badge warn "$(tr_text "Часовой пояс macOS" "macOS Timezone")" "$MACOS_HOST_TZ — $(tr_text "виден Node.js/Electron без Runtime Profile!" "visible to Node.js/Electron without Runtime Profile!")"
+      ui_badge warn "$tz_lbl" "$tz_val — $(tr_text "виден приложениям Node.js/Electron без защиты среды" "visible to Node.js/Electron apps without Runtime Guard")"
+      ui_advice_tr "Часовой пояс ОС виден приложению" "The OS timezone is visible to apps" \
+        "Включите защиту среды [2]" "Enable Runtime Guard [2]"
     fi
   else
-    ui_badge ok "$(tr_text "Часовой пояс macOS" "macOS Timezone")" "${MACOS_HOST_TZ:-unknown}"
+    ui_badge ok "$tz_lbl" "$tz_val"
   fi
 
-  local hp_list=() hp_line
+  local hp_list=() hp_line hp_lbl
+  hp_lbl="$(tr_text "Скрытые прокси" "Hidden proxies")"
   while IFS= read -r hp_line; do
     [ -n "$hp_line" ] && hp_list+=("$hp_line")
   done <<EOF
 $(audit_hidden_proxies)
 EOF
   if [ "${#hp_list[@]}" -eq 0 ]; then
-    ui_badge ok "$(tr_text "Скрытые прокси" "Hidden Proxy Configs")" "$(tr_text "Чисто (.gitconfig / .npmrc / rc)" "Clean (.gitconfig / .npmrc / shell rc)")"
+    ui_badge ok "$hp_lbl" "$(tr_text "Не найдены (.gitconfig / .npmrc / rc-файлы)" "None (.gitconfig / .npmrc / shell rc)")"
   else
-    ui_badge warn "$(tr_text "Скрытые прокси" "Hidden Proxy Configs")" "Found: ${#hp_list[@]}"
+    ui_badge warn "$hp_lbl" "$(tr_text "Найдено" "Found"): ${#hp_list[@]}"
     local h
     for h in "${hp_list[@]}"; do
-      printf '      %s· %s%s\n' "$C_MUTED" "$h" "$C_RESET"
+      ui_subitem "$(ui_short_path "$h")"
     done
+    ui_advice_tr "Найдены прокси в .gitconfig / .npmrc" "Proxies found in .gitconfig / .npmrc" \
+      "Включите защиту среды [2] — она изолирует их для Claude" "Enable Runtime Guard [2] to isolate them"
   fi
 
   run_macos_config_audit
+  local cfg_lbl
+  cfg_lbl="$(tr_text "Аудит настроек" "Config audit")"
   if [ "${#CFG_ISSUES[@]}" -eq 0 ]; then
-    ui_badge ok "$(tr_text "Конфиги & MCP Аудит" "Configs & MCP Audit")" "$(tr_text "Проверено файлов:" "Checked files:") $CFG_SCANNED_COUNT · Healthy"
+    ui_badge ok "$cfg_lbl" "$(tr_text "Проверено файлов: $CFG_SCANNED_COUNT · замечаний нет" "Files checked: $CFG_SCANNED_COUNT · no issues")"
   else
-    local iss sev msg
+    local iss sev code msg det
     for iss in "${CFG_ISSUES[@]}"; do
       sev="${iss%%|*}"
       msg="${iss#*|}"
+      code="${msg%%|*}"
       msg="${msg#*|}"
-      ui_badge "$sev" "Config / MCP Audit" "$msg"
+      cfg_issue_human "$code" "$msg"
+      det="$CFG_H_DESC"
+      [ -n "$CFG_H_FILE" ] && det="$det · $(tr_text "Файл" "File"): $(ui_short_path "$CFG_H_FILE")"
+      ui_badge "$sev" "$cfg_lbl" "$det"
+      if [ "$sev" = "warn" ] || [ "$sev" = "err" ]; then
+        ui_advice "$CFG_H_DESC" "$(tr_text "Включите защиту среды [2] — она исправит настройки" "Enable Runtime Guard [2] to fix the settings")"
+      fi
     done
   fi
 
@@ -267,8 +446,24 @@ EOF
 $(scan_third_party_oauth_macos)
 EOF
   if [ "${#tp_hits[@]}" -gt 0 ]; then
-    ui_badge warn "3rd-Party OAuth" "$(tr_text "Найдены следы ключей Anthropic в сторонних клиентах:" "Anthropic OAuth/API traces in 3rd-party clients:") ${#tp_hits[@]}"
+    ui_badge warn "$(tr_text "Сторонние клиенты" "3rd-party clients")" \
+      "$(tr_text "Найдены следы ключей Anthropic (OAuth/API):" "Anthropic OAuth/API traces found:") ${#tp_hits[@]}"
+    for tp in "${tp_hits[@]}"; do
+      ui_subitem "$(ui_short_path "$tp")"
+    done
+    ui_advice_tr "Найдены ключи Anthropic в сторонних клиентах" "Anthropic keys found in 3rd-party clients" \
+      "Проверьте эти клиенты и при необходимости удалите ключи вручную" "Review those clients and remove the keys manually if needed"
   fi
+}
+
+run_network_check_with_progress() {
+  # Same probes as run_full_network_check; only adds the [n/4] progress lines and elapsed time
+  local persist="${1:-0}" t0="$SECONDS"
+  printf '\n'
+  UI_PROGRESS=1
+  run_full_network_check "$persist"
+  UI_PROGRESS=0
+  ui_progress_done "$((SECONDS - t0))"
 }
 
 do_check() {
@@ -282,22 +477,23 @@ do_check() {
     return 0
   fi
 
-  ui_header "$(tr_text "Полная диагностика среды и утечек" "Full Environment & Leak Diagnostic")"
+  ui_header check
+  ui_count_begin
   if [ "$WITH_NETWORK" -eq 1 ]; then
-    printf '\n  %s◌ %s%s\n' "$C_MUTED" "$(tr_text "Проверка маршрутов Cloudflare, Anthropic API, IPv6, STUN, DNS и ASN..." "Probing Cloudflare, Anthropic API, IPv6, STUN, DNS & ASN...")" "$C_RESET"
-    run_full_network_check 0
+    run_network_check_with_progress 0
     render_network_report
   else
-    printf '\n  %sℹ %s%s\n' "$C_MUTED" "$(tr_text "Сетевые пробы пропущены (добавьте --network для полной проверки)." "Live network probes skipped (pass --network for full check).")" "$C_RESET"
+    printf '\n'
+    ui_note info "$(tr_text "Сетевые проверки пропущены (добавьте --network для полной диагностики)." "Live network probes skipped (pass --network for the full check).")"
   fi
   render_local_audit
+  ui_verdict
 }
 
 do_repair() {
   local interactive="${1:-0}"
-  ui_header "$(tr_text "Настройка защиты среды (Runtime Guard & Hygiene)" "Configure Runtime Guard & Config Hygiene")"
-  printf '\n  %s◌ %s%s\n' "$C_MUTED" "$(tr_text "Анализ маршрута и среды macOS..." "Analyzing route & macOS environment...")" "$C_RESET"
-  run_full_network_check "$APPLY"
+  ui_header repair
+  run_network_check_with_progress "$APPLY"
   render_network_report
   render_local_audit
 
@@ -309,33 +505,28 @@ do_repair() {
   br_spec="$(discover_macos_browser || true)"
 
   if [ "$interactive" -eq 1 ] && [ "$APPLY" -ne 1 ]; then
-    printf '\n  %s? %s [Y/n]: %s' "$C_ACCENT_B" "$(tr_text "Применить защиту Runtime Profile и гигиену конфигов (с Backup)?" "Apply Runtime Profile & config hygiene (creates SHA-256 Backup)?")" "$C_RESET"
-    local ans="y"
-    read -r ans || ans="n"
-    case "$ans" in
-      ""|y|Y|1) do_apply=1 ;;
-      *) printf '  %s%s%s\n' "$C_MUTED" "$(tr_text "Отменено без изменений." "Canceled without changes.")" "$C_RESET"; return 0 ;;
-    esac
+    printf '\n'
+    if ui_confirm "$(tr_text "Включить защиту среды и исправить настройки? Будет создана резервная копия." "Enable Runtime Guard and fix settings? A backup is created first.")" y; then
+      do_apply=1
+    else
+      ui_note info "$(tr_text "Отменено, изменений нет." "Canceled, nothing changed.")"
+      return 0
+    fi
     if [ -n "$br_spec" ] && [ -d "$HOME_DIR/Desktop" ] && [ "$do_br_sc" -ne 1 ]; then
-      printf '  %s? %s [Y/n]: %s' "$C_ACCENT_B" "$(tr_text "Создать отдельный ярлык «Claude Web (Aegis Browser)» на Рабочем столе?" "Create a 'Claude Web (Aegis Browser)' launcher on your Desktop?")" "$C_RESET"
-      local br_ans="y"
-      read -r br_ans || br_ans="n"
-      case "$br_ans" in
-        ""|y|Y|1) do_br_sc=1 ;;
-      esac
+      if ui_confirm "$(tr_text "Создать на Рабочем столе ярлык «Claude Web (Aegis Browser)»?" "Create a 'Claude Web (Aegis Browser)' shortcut on your Desktop?")" y; then
+        do_br_sc=1
+      fi
     fi
     if [ "$MACOS_NTP_STATE" = "off" ]; then
-      printf '  %s? %s [y/N]: %s' "$C_ACCENT_B" "$(tr_text "Включить системную синхронизацию времени NTP (запрос пароля macOS)?" "Enable macOS Network Time sync (prompts for admin password)?")" "$C_RESET"
-      local ntp_ans="n"
-      read -r ntp_ans || ntp_ans="n"
-      case "$ntp_ans" in
-        y|Y|1) do_ntp=1 ;;
-      esac
+      if ui_confirm "$(tr_text "Включить синхронизацию времени macOS? Потребуется пароль администратора." "Enable macOS network time sync? Requires the admin password.")" n; then
+        do_ntp=1
+      fi
     fi
   fi
 
   if [ "$do_apply" -ne 1 ]; then
-    printf '\n  %sℹ %s%s\n' "$C_INFO" "$(tr_text "Режим PREVIEW: ничего не изменено. Добавьте --apply для записи." "PREVIEW mode: nothing modified. Pass --apply to commit.")" "$C_RESET"
+    printf '\n'
+    ui_note info "$(tr_text "Режим просмотра: ничего не изменено. Добавьте --apply, чтобы применить." "Preview mode: nothing changed. Pass --apply to commit.")"
     return 0
   fi
 
@@ -347,27 +538,30 @@ do_repair() {
   fixed_cnt="$(repair_macos_configs)"
   backup_seal
 
+  ui_section "$(tr_text "Защита включена" "Protection Applied")"
   if [ "$do_ntp" -eq 1 ] && [ "$FORCE" -ne 1 ]; then
     if enable_macos_ntp_privileged; then
-      ui_badge ok "macOS NTP" "$(tr_text "Синхронизация времени включена" "Network Time enabled")"
+      ui_badge ok "$(tr_text "Синхронизация времени" "Time sync (NTP)")" "$(tr_text "Включена" "Enabled")"
     fi
   fi
-
-  ui_section "$(tr_text "Готово" "Protection Applied")"
-  ui_badge ok "Backup ID" "$BACKUP_CUR_ID"
-  ui_badge ok "Runtime Profile" "TZ=$NET_TZ · $NET_LOCALE · Policy=$NET_ROUTE"
-  [ "$do_br_sc" -eq 1 ] && ui_badge ok "Browser Shortcut" "$HOME_DIR/Desktop/Claude Web (Aegis Browser).command"
-  [ "$fixed_cnt" -gt 0 ] && ui_badge ok "Configs Healed" "$fixed_cnt file(s) updated"
+  ui_badge ok "$(tr_text "Резервная копия" "Backup ID")" "$BACKUP_CUR_ID"
+  ui_badge ok "Runtime Profile" "TZ=$NET_TZ · $(tr_text "локаль" "locale") $NET_LOCALE · $(tr_text "маршрут" "route") $(upper "$NET_ROUTE")"
+  if [ "$do_desk_sc" -eq 1 ] && [ -f "$HOME_DIR/Desktop/Claude (Aegis Protected).command" ]; then
+    ui_badge ok "$(tr_text "Ярлык Desktop" "Desktop shortcut")" "$HOME_DIR/Desktop/Claude (Aegis Protected).command"
+  fi
+  [ "$do_br_sc" -eq 1 ] && ui_badge ok "$(tr_text "Ярлык браузера" "Browser shortcut")" "$HOME_DIR/Desktop/Claude Web (Aegis Browser).command"
+  [ "$fixed_cnt" -gt 0 ] && ui_badge ok "$(tr_text "Исправлены настройки" "Configs healed")" "$(tr_text "Обновлено файлов: $fixed_cnt" "$fixed_cnt file(s) updated")"
   return 0
 }
 
 launch_protected_desktop_macos() {
   if [ -x "$RUNTIME_DIR/Launch-ClaudeDesktop.command" ]; then
     "$RUNTIME_DIR/Launch-ClaudeDesktop.command"
-    ui_badge ok "Claude Desktop" "$(tr_text "Запущен с защитой TZ/Locale и WebRTC UDP" "Launched with TZ/Locale & WebRTC UDP protection")"
+    ui_badge ok "Claude Desktop" "$(tr_text "Запущен: часовой пояс региона VPN и блокировка утечки WebRTC UDP" "Launched with VPN-matched timezone and WebRTC UDP leak block")"
   elif [ -d "/Applications/Claude.app" ] || [ -d "$HOME_DIR/Applications/Claude.app" ]; then
     TZ="UTC" LANG="en_US.UTF-8" open -n -a "Claude" --args --force-webrtc-ip-handling-policy=disable_non_proxied_udp
-    ui_badge ok "Claude Desktop" "$(tr_text "Запущен с базовой защитой WebRTC UDP" "Launched with WebRTC UDP protection")"
+    ui_badge ok "Claude Desktop" "$(tr_text "Запущен с блокировкой утечки WebRTC UDP (TZ=UTC)" "Launched with WebRTC UDP leak block (TZ=UTC)")"
+    ui_note info "$(tr_text "Чтобы использовать часовой пояс региона VPN, включите защиту среды [2]." "Enable Runtime Guard [2] for a VPN-matched timezone.")"
   else
     ui_badge err "Claude Desktop" "$(tr_text "Claude.app не найден в /Applications" "Claude.app not found in /Applications")"
     return 1
@@ -375,10 +569,12 @@ launch_protected_desktop_macos() {
 }
 
 launch_protected_browser_macos() {
+  local lbl
+  lbl="$(tr_text "Изолированный браузер" "Isolated browser")"
   if [ -x "$RUNTIME_DIR/Launch-ClaudeBrowser.command" ]; then
     "$RUNTIME_DIR/Launch-ClaudeBrowser.command" "$BROWSER_URL"
-    ui_badge ok "Aegis Browser" "$(tr_text "Открыт с изолированными cookies/LocalStorage, TZ и защитой WebRTC UDP" "Opened with isolated cookies/LocalStorage, TZ & WebRTC UDP guard")"
-    printf '  %sℹ %s%s\n' "$C_MUTED" "$(tr_text "При сбросе идентификаторов [5] профиль этого браузера очищается автоматически, не затрагивая ваш основной браузер." "Running ID Reset [5] wipes this profile automatically without touching your personal browser.")" "$C_RESET"
+    ui_badge ok "$lbl" "$(tr_text "Открыт: отдельные cookies и LocalStorage, часовой пояс региона VPN, защита WebRTC UDP" "Opened with isolated cookies/LocalStorage, VPN-matched timezone and WebRTC UDP guard")"
+    ui_note info "$(tr_text "При сбросе идентификаторов [5] профиль этого браузера очищается автоматически; основной браузер не затрагивается." "Reset [5] wipes this profile automatically without touching your main browser.")"
     return 0
   fi
   local br_spec=""
@@ -388,11 +584,64 @@ launch_protected_browser_macos() {
     local br_bin="${br_spec#*|}"
     mkdir -p "$AEGIS_HOME/browser-profile"
     TZ="UTC" LANG="en_US.UTF-8" "$br_bin" --user-data-dir="$AEGIS_HOME/browser-profile" --no-first-run --no-default-browser-check --lang=en-US --force-webrtc-ip-handling-policy=disable_non_proxied_udp --enforce-webrtc-ip-permission-check "$BROWSER_URL" >/dev/null 2>&1 &
-    ui_badge ok "Aegis Browser ($br_name)" "$(tr_text "Открыт изолированный профиль для claude.ai" "Opened isolated profile for claude.ai")"
+    ui_badge ok "$lbl" "$br_name · $(tr_text "открыт отдельный профиль для claude.ai" "opened a separate profile for claude.ai")"
     return 0
   fi
-  ui_badge err "Aegis Browser" "$(tr_text "Не найден Chrome, Brave, Edge, Vivaldi или Arc в /Applications" "No Chromium browser (Chrome, Brave, Edge, Arc) found in /Applications")"
+  ui_badge err "$lbl" "$(tr_text "Не найден Chrome, Brave, Edge, Vivaldi, Chromium или Arc в /Applications" "No Chromium browser (Chrome, Brave, Edge, Vivaldi, Chromium, Arc) found in /Applications")"
   return 1
+}
+
+do_restore_interactive() {
+  ui_header restore
+  local ids=() id n=0
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    ids+=("$id")
+    n=$((n + 1))
+    [ "$n" -ge 9 ] && break
+  done <<EOF
+$(backup_list_ids)
+EOF
+
+  if [ "$n" -eq 0 ]; then
+    printf '\n'
+    ui_badge info "$(tr_text "Восстановление" "Restore")" "$(tr_text "Резервных копий пока нет — они создаются пунктом [2]" "No backups yet — option [2] creates them")"
+    return 0
+  fi
+
+  ui_section "$(tr_text "Резервные копии" "Backups")"
+  local i=0
+  while [ "$i" -lt "$n" ]; do
+    printf '  %s[%d]%s %s\n' "$C_ACCENT_B" "$((i + 1))" "$C_RESET" "$(backup_describe "${ids[$i]}")"
+    i=$((i + 1))
+  done
+
+  printf '\n  %s?%s %s ' "$C_ACCENT_B" "$C_RESET" \
+    "$(tr_text "Выберите копию [1–$n] · Enter — последняя · Esc — отмена:" "Choose a backup [1–$n] · Enter = latest · Esc = cancel:")"
+  local pick=""
+  while [ -z "$pick" ]; do
+    if ! ui_read_key; then pick="cancel"; break; fi
+    case "$UI_KEY" in
+      ENTER) pick=1 ;;
+      ESC|q|Q|й|Й) pick="cancel" ;;
+      [1-9]) if [ "$UI_KEY" -le "$n" ]; then pick="$UI_KEY"; fi ;;
+      *) ;;
+    esac
+  done
+  if [ "$pick" = "cancel" ]; then
+    printf '%s%s%s\n' "$C_MUTED" "$(tr_text "Отмена" "Canceled")" "$C_RESET"
+    return 0
+  fi
+  printf '%s\n\n' "$pick"
+
+  local sel_id="${ids[$((pick - 1))]}"
+  if backup_restore "$sel_id" 0 "$FORCE" 1; then
+    printf '\n'
+    if ui_confirm "$(tr_text "Восстановить файлы из этой резервной копии?" "Restore files from this backup?")" n; then
+      printf '\n'
+      backup_restore "$sel_id" 1 "$FORCE" 1 || true
+    fi
+  fi
 }
 
 # ---- Non-interactive CLI Dispatch ------------------------------------------
@@ -407,147 +656,297 @@ case "$ACTION" in
     exit $?
     ;;
   restore)
-    ui_header "$(tr_text "Откат изменений из транзакционного бэкапа" "Restore from Transactional Backup")"
+    ui_header restore
     printf '\n'
-    backup_restore "$RESTORE_ID" "$APPLY" "$FORCE"
+    backup_restore "$RESTORE_ID" "$APPLY" "$FORCE" 0
     exit $?
     ;;
   reset)
     if [ "$APPLY" -eq 1 ]; then
-      exec bash "$SCRIPT_DIR/reset-claude-identity.command" --apply
+      exec bash "$SCRIPT_DIR/reset-claude-identity.command" --apply --lang "$UI_LANG"
     else
-      exec bash "$SCRIPT_DIR/reset-claude-identity.command"
+      exec bash "$SCRIPT_DIR/reset-claude-identity.command" --lang "$UI_LANG"
     fi
     ;;
   desktop)
-    ui_header
+    ui_header desktop
     printf '\n'
     launch_protected_desktop_macos
     exit $?
     ;;
   browser)
-    ui_header
+    ui_header browser
     printf '\n'
     launch_protected_browser_macos
     exit $?
     ;;
 esac
 
-# ---- Interactive TUI Loop --------------------------------------------------
+# ---- Interactive TUI: dashboard (cheap local checks only) ---------------------
+
+DASH_DIRTY=1
+DASH_GUARD=0
+DASH_GUARD_TZ=""
+DASH_GUARD_ROUTE=""
+DASH_CFG_PROBLEMS=0
+
+dash_collect() {
+  # Local-only probes: scutil proxy, profile.json, NTP/timezone, config audit. No network calls.
+  detect_system_proxy
+  DASH_GUARD=0
+  DASH_GUARD_TZ=""
+  DASH_GUARD_ROUTE=""
+  if [ -f "$RUNTIME_DIR/profile.json" ]; then
+    DASH_GUARD=1
+    DASH_GUARD_TZ="$(profile_field timezone)"
+    DASH_GUARD_ROUTE="$(profile_field network_policy)"
+  fi
+  detect_macos_time_and_ntp
+  run_macos_config_audit
+  DASH_CFG_PROBLEMS=0
+  if [ "${#CFG_ISSUES[@]}" -gt 0 ]; then
+    local iss
+    for iss in "${CFG_ISSUES[@]}"; do
+      case "$iss" in
+        warn\|*|err\|*) DASH_CFG_PROBLEMS=$((DASH_CFG_PROBLEMS + 1)) ;;
+      esac
+    done
+  fi
+  DASH_DIRTY=0
+}
+
+dash_render() {
+  local lbl det st parts
+  # 1. Anthropic route
+  lbl="$(tr_text "Сеть Anthropic" "Anthropic route")"
+  if [ "$LAST_NET_CHECKED" -eq 1 ]; then
+    if [ "$NET_VERIFIED" -eq 1 ]; then
+      parts="$(upper "$NET_ROUTE")"
+      [ -n "$NET_COUNTRY" ] && parts="$NET_COUNTRY · $parts"
+      case "$NET_TYPE" in
+        isp|mobile|datacenter) parts="$parts · $(upper "$NET_TYPE")" ;;
+      esac
+      ui_badge ok "$lbl" "$(tr_text "Доступен" "Allowed") ($parts)"
+    else
+      case "$NET_ANTHROPIC_DETAIL" in
+        *403*) ui_badge err "$lbl" "$(tr_text "Заблокирован" "Blocked")" ;;
+        *)     ui_badge err "$lbl" "$(tr_text "Недоступен" "Unreachable")" ;;
+      esac
+    fi
+  else
+    det="$(tr_text "Не проверено — выберите [1]" "Not checked — choose [1]")"
+    [ "$SYS_PROXY_CFG" -eq 1 ] && det="$det · $(tr_text "прокси" "proxy") $SYS_PROXY_DISPLAY"
+    ui_badge info "$lbl" "$det"
+  fi
+
+  # 2. Traffic leaks
+  lbl="$(tr_text "Утечки трафика" "Traffic leaks")"
+  if [ "$LAST_NET_CHECKED" -eq 1 ]; then
+    st="ok"
+    case "$NET_STUN_STATUS" in
+      not_available|same_as_https) ;;
+      *) st="warn" ;;
+    esac
+    if [ "$NET_IPV6_STATUS" = "different_from_https" ] || [ "$NET_DNS_STATUS" = "country_mismatch" ]; then st="err"; fi
+    ui_badge "$st" "$lbl" "IPv6: $(net_ipv6_human "$NET_IPV6_STATUS") · UDP: $(net_udp_human "$NET_STUN_STATUS") · DNS: $(net_dns_human "$NET_DNS_STATUS")"
+  else
+    ui_badge muted "$lbl" "$(tr_text "Не проверено" "Not checked")"
+  fi
+
+  # 3. Runtime Guard
+  lbl="$(tr_text "Защита Runtime" "Runtime Guard")"
+  if [ "$DASH_GUARD" -eq 1 ]; then
+    ui_badge active "$lbl" "$(tr_text "Включена" "On") (TZ=${DASH_GUARD_TZ:-UTC} · $(tr_text "маршрут" "route") $(upper "${DASH_GUARD_ROUTE:-direct}"))"
+  else
+    ui_badge muted "$lbl" "$(tr_text "Выключена — выберите [2]" "Off — choose [2]")"
+  fi
+
+  # 4. Environment
+  local oks="" probs=""
+  lbl="$(tr_text "Параметры среды" "Environment")"
+  case "$MACOS_NTP_STATE" in
+    on|timed_active) oks="$(tr_text "NTP в норме" "NTP OK")" ;;
+    off)             probs="$(tr_text "NTP выключен" "NTP off")" ;;
+    *)               oks="$(tr_text "NTP: н/д" "NTP: n/a")" ;;
+  esac
+  if [ "$DASH_CFG_PROBLEMS" -gt 0 ]; then
+    probs="$(join_dot "$probs" "$(tr_text "есть замечания к настройкам" "settings have issues")")"
+  else
+    oks="$(join_dot "$oks" "$(tr_text "конфигурация проверена" "config verified")")"
+  fi
+  if [ "$MACOS_TZ_SENSITIVE" -eq 1 ] && [ "$DASH_GUARD" -ne 1 ]; then
+    probs="$(join_dot "$probs" "$(tr_text "пояс ОС виден приложению" "OS timezone visible to apps")")"
+  elif [ "$DASH_GUARD" -eq 1 ]; then
+    oks="$(join_dot "$oks" "$(tr_text "пояс ОС изолирован" "OS timezone isolated")")"
+  else
+    oks="$(join_dot "$oks" "$(tr_text "пояс ОС в норме" "OS timezone OK")")"
+  fi
+  if [ -n "$probs" ]; then
+    ui_badge warn "$lbl" "$probs"
+  else
+    ui_badge ok "$lbl" "$oks"
+  fi
+}
+
+# ---- Interactive TUI: menu (redrawn in place on arrow keys) -------------------
+
+MENU_L=()
+MENU_H=()
+MENU_FOOT=""
+MENU_LINES=0
+
+menu_texts() {
+  MENU_L=(
+    "$(tr_text "Полная диагностика сети, утечек и среды" "Full network, leak & environment check")"
+    "$(tr_text "Включить защиту среды и создать ярлыки (Runtime Guard)" "Enable Runtime Guard & create shortcuts")"
+    "$(tr_text "Запустить Claude Desktop в защищённом режиме" "Launch Claude Desktop in protected mode")"
+    "$(tr_text "Открыть изолированный браузер для claude.ai" "Open isolated browser for claude.ai")"
+    "$(tr_text "Сбросить локальные идентификаторы Claude" "Reset local Claude identifiers")"
+    "$(tr_text "Восстановить из резервной копии (Restore)" "Restore from backup")"
+    "$(tr_text "Выход" "Exit")"
+  )
+  MENU_H=(
+    "$(tr_text "Проверяет маршрут к Anthropic, IPv6, UDP STUN, DNS, ASN и конфигурацию без изменений в системе" "Checks the Anthropic route, IPv6, UDP STUN, DNS, ASN and configs without changing anything")"
+    "$(tr_text "Изолирует часовой пояс и прокси для CLI, создаёт защищённые ярлыки Claude Desktop и браузера" "Isolates timezone and proxy for the CLI, creates protected Claude Desktop and browser shortcuts")"
+    "$(tr_text "Часовой пояс региона VPN и блокировка утечки WebRTC UDP" "VPN-matched timezone and WebRTC UDP leak block")"
+    "$(tr_text "Отдельный профиль без cookies основного браузера; очищается при сбросе [5]" "Separate profile without your main browser cookies; wiped by reset [5]")"
+    "$(tr_text "Удаляет machineID, ant-did, соли телеметрии и профиль браузера Aegis. Диалоги и MEMORY.md сохраняются" "Removes machineID, ant-did, telemetry salts and the Aegis browser profile. Chats and MEMORY.md are kept")"
+    "$(tr_text "Возвращает исходный PATH и файлы настроек с проверкой SHA-256" "Restores the original PATH and config files (SHA-256 verified)")"
+    ""
+  )
+  MENU_FOOT="$(tr_text "[↑/↓] Навигация · [Enter] Выбрать · [1–7] Быстрый выбор · [L] Рус/Eng · [Esc] Выход" "[↑/↓] Navigate · [Enter] Select · [1–7] Quick select · [L] Eng/Рус · [Esc] Quit")"
+}
+
+menu_draw() {
+  # Prints the menu block and records its height in MENU_LINES for in-place redraws
+  local lines=0 i=0 j num row width
+  width=$((UI_COLS - 4))
+  [ "$width" -gt "$UI_BOX_W" ] && width="$UI_BOX_W"
+  [ "$width" -lt 30 ] && width=30
+  printf '\n'
+  ui_rule
+  lines=2
+  while [ "$i" -lt 7 ]; do
+    num=$((i + 1))
+    if [ "$i" -eq "$SEL" ]; then
+      row="$(ui_trunc "$G_POINTER [$num] ${MENU_L[$i]}" "$UI_BOX_W")"
+      printf '  %s' "$C_HL"
+      ui_pad "$row" "$UI_BOX_W"
+      printf '%s\n' "$C_RESET"
+    else
+      row="$(ui_trunc "  [$num] ${MENU_L[$i]}" "$UI_BOX_W")"
+      printf '  %s\n' "$row"
+    fi
+    lines=$((lines + 1))
+    i=$((i + 1))
+  done
+  ui_rule
+  lines=$((lines + 1))
+  ui_wrap "${MENU_H[$SEL]}" "$width"
+  j=0
+  while [ "$j" -lt "${#UI_WRAP_LINES[@]}" ]; do
+    printf '  %s%s%s\n' "$C_MUTED" "${UI_WRAP_LINES[$j]}" "$C_RESET"
+    lines=$((lines + 1))
+    j=$((j + 1))
+  done
+  printf '\n'
+  lines=$((lines + 1))
+  width=$((UI_COLS - 4))
+  [ "$width" -lt 30 ] && width=30
+  ui_wrap "$MENU_FOOT" "$width"
+  j=0
+  while [ "$j" -lt "${#UI_WRAP_LINES[@]}" ]; do
+    printf '  %s%s%s\n' "$C_MUTED" "${UI_WRAP_LINES[$j]}" "$C_RESET"
+    lines=$((lines + 1))
+    j=$((j + 1))
+  done
+  MENU_LINES="$lines"
+}
+
+ui_set_title
+trap 'ui_cursor_show' EXIT
+trap 'ui_cursor_show; printf "\n"; exit 130' INT TERM
+UI_RESIZED=0
+trap 'UI_RESIZED=1' WINCH
 
 SEL=0
+NEED_FULL=1
+CAN_PARTIAL=0
 while true; do
-  clear 2>/dev/null || printf '\n\n'
-  ui_header
-  printf '\n'
-  if [ -f "$RUNTIME_DIR/profile.json" ]; then
-    ptz="$(run_js_or_py_json_get "$RUNTIME_DIR/profile.json" "timezone")"
-    ppol="$(run_js_or_py_json_get "$RUNTIME_DIR/profile.json" "network_policy")"
-    ui_badge active "Runtime Guard" "Active (TZ=${ptz:-UTC} · Policy=${ppol:-direct})"
+  if [ "$NEED_FULL" -eq 1 ] || [ "$UI_RESIZED" -eq 1 ] || [ "$CAN_PARTIAL" -eq 0 ]; then
+    UI_RESIZED=0
+    ui_refresh_cols
+    CAN_PARTIAL=0
+    if [ -t 1 ] && [ "$UI_COLS" -ge 72 ]; then CAN_PARTIAL=1; fi
+    menu_texts
+    clear 2>/dev/null || printf '\n\n'
+    ui_header main
+    [ "$DASH_DIRTY" -eq 1 ] && dash_collect
+    printf '\n'
+    dash_render
+    menu_draw
+    NEED_FULL=0
   else
-    ui_badge muted "Runtime Guard" "$(tr_text "Выключена — выберите [2] для настройки" "Inactive — choose [2] to enable")"
+    # Arrow keys: move up over the previous menu block, clear to end of screen, redraw only the menu
+    printf '\033[%dA\r\033[J' "$MENU_LINES"
+    menu_draw
   fi
-  if [ "$LAST_NET_CHECKED" -eq 1 ]; then
-    ui_badge "$([ "$NET_VERIFIED" -eq 1 ] && echo ok || echo err)" "Anthropic Route" "$NET_COUNTRY ($NET_COLO) · $NET_ANTHROPIC_DETAIL · IPv6:$NET_IPV6_STATUS · UDP:$NET_STUN_STATUS"
-  fi
+  ui_cursor_hide
 
-  printf '\n  %s────────────────────────────────────────────────────────────────────%s\n' "$C_BORDER" "$C_RESET"
-  M0="$(tr_text "Полная диагностика сети, утечек и среды" "Full Network, Leak & Environment Diagnostic")"
-  M1="$(tr_text "Включить защиту среды и ярлыки (Runtime Guard)" "Enable Runtime Guard & Create Shortcuts")"
-  M2="$(tr_text "Запустить Claude Desktop в защищённом режиме" "Launch Claude Desktop (Protected Mode)")"
-  M3="$(tr_text "Открыть чистый изолированный браузер для Claude (claude.ai)" "Open Clean Isolated Browser for Claude (claude.ai)")"
-  M4="$(tr_text "Сбросить локальные ID Claude (+ профиль Aegis-браузера)" "Reset Local Claude IDs (+ Aegis Browser Profile)")"
-  M5="$(tr_text "Откатить изменения из бэкапа (Restore)" "Restore from Transactional Backup")"
-  M6="$(tr_text "Выход" "Exit")"
-
-  idx=0
-  for label in "$M0" "$M1" "$M2" "$M3" "$M4" "$M5" "$M6"; do
-    num=$((idx + 1))
-    if [ "$idx" -eq "$SEL" ]; then
-      printf '  %s❯ [%d] %s%s\n' "$C_ACCENT_B" "$num" "$label" "$C_RESET"
-    else
-      printf '    [%d] %s\n' "$num" "$label"
-    fi
-    idx=$((idx + 1))
-  done
-  printf '  %s────────────────────────────────────────────────────────────────────%s\n' "$C_BORDER" "$C_RESET"
-  printf '  %s%s%s\n' "$C_MUTED" "$(tr_text "[↑/↓] Навигация · [Enter] Выбор · [1..7] Быстро · [L] Рус/Eng · [Q] Выход" "[↑/↓] Navigate · [Enter] Select · [1..7] Quick · [L] Eng/Рус · [Q] Quit")" "$C_RESET"
-
-  IFS= read -rsn1 key || exit 0
-  if [ "$key" = "$ESC" ]; then
-    IFS= read -rsn2 -t 1 rest || rest=""
-    case "$rest" in
-      "[A") SEL=$(( (SEL + 6) % 7 )) ;;
-      "[B") SEL=$(( (SEL + 1) % 7 )) ;;
-    esac
-    continue
+  if ! ui_read_key; then
+    ui_cursor_show
+    printf '\n'
+    exit 0
   fi
 
   action_pick=""
-  case "$key" in
-    "") action_pick="$SEL" ;;
-    1) action_pick=0 ;;
-    2) action_pick=1 ;;
-    3) action_pick=2 ;;
-    4) action_pick=3 ;;
-    5) action_pick=4 ;;
-    6) action_pick=5 ;;
-    7|q|Q) printf '\n'; exit 0 ;;
-    l|L) toggle_lang; continue ;;
+  case "$UI_KEY" in
+    UP)            SEL=$(( (SEL + 6) % 7 )) ;;
+    DOWN)          SEL=$(( (SEL + 1) % 7 )) ;;
+    ENTER)         action_pick="$SEL" ;;
+    1|2|3|4|5|6|7) action_pick=$((UI_KEY - 1)) ;;
+    ESC|q|Q|й|Й)   action_pick=6 ;;
+    l|L|д|Д)       toggle_lang; NEED_FULL=1 ;;
+    *) ;;
   esac
+  [ -n "$action_pick" ] || continue
 
+  ui_cursor_show
+  if [ "$action_pick" -eq 6 ]; then
+    printf '\n'
+    exit 0
+  fi
+
+  SEL="$action_pick"
+  clear 2>/dev/null || true
   case "$action_pick" in
     0)
-      SEL=0; clear 2>/dev/null || true
       WITH_NETWORK=1 do_check
-      printf '\n  %s%s%s' "$C_MUTED" "$(tr_text "Нажмите Enter для возврата в меню..." "Press Enter to return to menu...")" "$C_RESET"
-      read -r _ || true
+      DASH_DIRTY=1
       ;;
     1)
-      SEL=1; clear 2>/dev/null || true
       do_repair 1
-      printf '\n  %s%s%s' "$C_MUTED" "$(tr_text "Нажмите Enter для возврата в меню..." "Press Enter to return to menu...")" "$C_RESET"
-      read -r _ || true
+      DASH_DIRTY=1
       ;;
     2)
-      SEL=2; clear 2>/dev/null || true
-      ui_header
+      ui_header desktop
       printf '\n'
       launch_protected_desktop_macos || true
-      printf '\n  %s%s%s' "$C_MUTED" "$(tr_text "Нажмите Enter для возврата в меню..." "Press Enter to return to menu...")" "$C_RESET"
-      read -r _ || true
       ;;
     3)
-      SEL=3; clear 2>/dev/null || true
-      ui_header
+      ui_header browser
       printf '\n'
       launch_protected_browser_macos || true
-      printf '\n  %s%s%s' "$C_MUTED" "$(tr_text "Нажмите Enter для возврата в меню..." "Press Enter to return to menu...")" "$C_RESET"
-      read -r _ || true
       ;;
     4)
-      SEL=4; clear 2>/dev/null || true
-      bash "$SCRIPT_DIR/reset-claude-identity.command"
-      printf '\n  %s%s%s' "$C_MUTED" "$(tr_text "Нажмите Enter для возврата в меню..." "Press Enter to return to menu...")" "$C_RESET"
-      read -r _ || true
+      AEGIS_FROM_MENU=1 bash "$SCRIPT_DIR/reset-claude-identity.command" --lang "$UI_LANG" || true
+      DASH_DIRTY=1
       ;;
     5)
-      SEL=5; clear 2>/dev/null || true
-      ui_header "$(tr_text "Откат изменений из транзакционного бэкапа" "Restore from Transactional Backup")"
-      printf '\n'
-      if backup_restore "latest" 0 "$FORCE"; then
-        printf '\n  %s? %s [y/N]: %s' "$C_ACCENT_B" "$(tr_text "Подтвердить восстановление из этого бэкапа?" "Confirm restore from this backup?")" "$C_RESET"
-        read -r yn || yn="n"
-        case "$yn" in
-          y|Y|1) backup_restore "latest" 1 "$FORCE" ;;
-        esac
-      fi
-      printf '\n  %s%s%s' "$C_MUTED" "$(tr_text "Нажмите Enter для возврата в меню..." "Press Enter to return to menu...")" "$C_RESET"
-      read -r _ || true
-      ;;
-    6)
-      printf '\n'
-      exit 0
+      do_restore_interactive
+      DASH_DIRTY=1
       ;;
   esac
+  ui_pause_menu
+  NEED_FULL=1
 done

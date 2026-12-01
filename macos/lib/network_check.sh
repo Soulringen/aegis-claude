@@ -431,6 +431,7 @@ check_ip_stability_hmac() {
 
 run_full_network_check() {
   local persist="${1:-0}"
+  ui_progress_step 1 "Маршрут к Cloudflare и Anthropic" "Cloudflare & Anthropic route"
   detect_system_proxy
   NET_DNS_SERVERS_COUNT="$(configured_macos_dns_count)"
 
@@ -490,6 +491,7 @@ run_full_network_check() {
   fi
 
   # Reputation: primary ipapi.is -> fallback whatismyip.ai -> fallback Team Cymru DNS
+  ui_progress_step 2 "Репутация IP и ASN" "IP & ASN reputation"
   NET_TYPE="unknown"; NET_ASN=""; NET_ORG=""; NET_IS_TOR=0; NET_IS_ABUSER=0
   local rep_tz="" rep_cc=""
   if [ -n "$eg_ip" ]; then
@@ -556,6 +558,7 @@ run_full_network_check() {
   fi
 
   # Two-factor region & IANA TZ
+  ui_progress_step 3 "Регион, часовой пояс и IPv6" "Region, timezone & IPv6"
   local geo_json geo_cc geo_tz
   geo_json="$(run_darwin_curl "$chosen" --url "https://reallyfreegeoip.org/json/" || true)"
   geo_cc="$(parse_json_str "$geo_json" "country_code" | tr '[:lower:]' '[:upper:]')"
@@ -598,6 +601,7 @@ run_full_network_check() {
   fi
 
   # UDP STUN
+  ui_progress_step 4 "UDP STUN и DNS" "UDP STUN & DNS"
   if [ -n "$eg_ip" ]; then
     local stun_res
     stun_res="$(probe_udp_stun "$eg_ip")"

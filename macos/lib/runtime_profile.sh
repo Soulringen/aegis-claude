@@ -176,11 +176,11 @@ update_shell_profile_managed_block() {
   rc_path="${info#*|}"
 
   if [ -L "$rc_path" ]; then
-    echo "Refusing to modify symlinked shell profile: $rc_path" >&2
+    echo "$(tr_text "Профиль оболочки — символическая ссылка, изменение отменено:" "Refusing to modify symlinked shell profile:") $rc_path" >&2
     return 1
   fi
   if [ -f "$rc_path" ] && [ "$(wc -c < "$rc_path" 2>/dev/null || echo 0)" -gt 2097152 ]; then
-    echo "Shell profile exceeds safe size limit: $rc_path" >&2
+    echo "$(tr_text "Профиль оболочки больше допустимого размера:" "Shell profile exceeds safe size limit:") $rc_path" >&2
     return 1
   fi
 
@@ -203,14 +203,14 @@ update_shell_profile_managed_block() {
     [ -z "$b_cnt" ] && b_cnt=0
     [ -z "$e_cnt" ] && e_cnt=0
     if [ "$b_cnt" -ne "$e_cnt" ] || [ "$b_cnt" -gt 1 ]; then
-      echo "Corrupt or incomplete managed block in $rc_path; refusing to overwrite" >&2
+      echo "$(tr_text "Фрагмент Aegis в профиле повреждён или неполон, перезапись отменена:" "Corrupt or incomplete managed block, refusing to overwrite:") $rc_path" >&2
       return 1
     fi
     if [ "$b_cnt" -eq 1 ]; then
       b_line="$(grep -Fn "$begin_mark" "$rc_path" | head -n 1 | cut -d: -f1)"
       e_line="$(grep -Fn "$end_mark" "$rc_path" | head -n 1 | cut -d: -f1)"
       if [ "$e_line" -le "$b_line" ]; then
-        echo "Reversed managed block markers in $rc_path; refusing to overwrite" >&2
+        echo "$(tr_text "Маркеры фрагмента Aegis в профиле переставлены, перезапись отменена:" "Reversed managed block markers, refusing to overwrite:") $rc_path" >&2
         return 1
       fi
     fi

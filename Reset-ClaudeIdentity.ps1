@@ -19,6 +19,9 @@
 .PARAMETER Force
   Run completely unattended with -Apply (skips any UAC elevation prompt if a service needs Administrator rights). Ignored without -Apply.
 
+.PARAMETER Lang
+  Interface language: ru or en. Defaults to the language saved by Aegis-Claude (ru if none).
+
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File .\Reset-ClaudeIdentity.ps1
 
@@ -28,11 +31,37 @@
 [CmdletBinding()]
 param(
     [switch]$Apply,
-    [switch]$Force
+    [switch]$Force,
+    [ValidateSet('', 'ru', 'en')]
+    [string]$Lang = ''
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Continue'
+
+# Shared console UI (colors, glyphs, language). A minimal fallback keeps this script
+# usable on its own if the lib folder is missing.
+$consoleUi = Join-Path (Join-Path $PSScriptRoot 'lib') 'ConsoleUI.ps1'
+if (Test-Path -LiteralPath $consoleUi -PathType Leaf) {
+    . $consoleUi
+    Initialize-AegisConsole
+    Initialize-AegisLanguage -RequestedLang $Lang
+} else {
+    $script:FallbackLang = if ($Lang -eq 'en') { 'en' } else { 'ru' }
+    function Select-Text { param([string]$Ru, [string]$En) if ($script:FallbackLang -eq 'en') { return $En } return $Ru }
+    function Get-AegisGlyph { param([string]$Role) switch ($Role) { 'ok' { 'OK' } 'warn' { '!' } 'err' { 'x' } 'step' { '-' } default { '*' } } }
+    function Write-AegisLine { param([string]$Text = '', [string]$Style = 'default') Write-Host $Text }
+    function Write-AegisSegments { param([object[]]$Segments) $s = ''; for ($i = 0; $i -lt $Segments.Count; $i += 2) { $s += [string]$Segments[$i] }; Write-Host $s }
+    function Write-AegisHeader { param([string]$Subtitle = '') Write-Host ''; Write-Host "  AEGIS CLAUDE v2.0  -  $Subtitle"; Write-Host ('  ' + ('-' * 68)) }
+    function Write-AegisSection { param([string]$Title) Write-Host ''; Write-Host "  $Title" }
+    function Write-AegisBadge { param([string]$Status, [string]$Label, [string]$Detail = '') Write-Host ('  {0} {1} {2}' -f (Get-AegisGlyph $Status), $Label.PadRight(22), $Detail) }
+    function Write-AegisStep { param([string]$Text) Write-Host "  - $Text" }
+    function Write-AegisDetailLine { param([string]$Text) Write-Host "      $Text" }
+    function Write-AegisNote { param([string]$Text, [string]$Role = 'info', [string]$Style = 'muted') Write-Host "  $Text" }
+    function Format-AegisCount { param([int]$N, [string]$One, [string]$Few, [string]$Many, [string]$EnOne, [string]$EnMany) if ($script:FallbackLang -eq 'en') { return "$N $EnMany" } return "$N $Many" }
+}
+
+$FromMenu = ($env:AEGIS_FROM_MENU -eq '1')
 
 # Desktop data roots (real %APPDATA%\Claude and any Microsoft Store package).
 # Filled in while building the target list, used by the markers display.
@@ -41,14 +70,17 @@ $DesktopRoots = @()
 function Wait-Exit {
     param(
         [int]$Code,
-        [string]$Message
+        [string]$Message,
+        [string]$Status = 'info'
     )
     Write-Host ''
-    Write-Host $Message
-    if (-not $Apply) {
+    if (-not [string]::IsNullOrWhiteSpace($Message)) {
+        Write-AegisSegments @(("  " + (Get-AegisGlyph $Status) + ' '), $Status, $Message, $(if ($Status -in @('ok', 'err', 'warn')) { $Status } else { 'default' }))
+    }
+    if (-not $Apply -and -not $FromMenu) {
         Write-Host ''
         try {
-            Read-Host 'Нажмите Enter, чтобы закрыть окно' | Out-Null
+            Read-Host (Select-Text '  Нажмите Enter, чтобы закрыть окно' '  Press Enter to close the window') | Out-Null
         } catch {
         }
     }
@@ -142,6 +174,18 @@ function Get-FirstExisting {
     return $null
 }
 
+function Write-Marker {
+    param([string]$Label, [string]$Value)
+    $v = switch ($Value) {
+        '__absent'     { Select-Text 'нет' 'absent' }
+        '__unreadable' { Select-Text 'есть, не читается' 'present, unreadable' }
+        '__present'    { Select-Text 'есть' 'present' }
+        default        { $Value }
+    }
+    $style = if ($Value -eq '__absent') { 'muted' } else { 'default' }
+    Write-AegisSegments @('    ', 'default', $Label.PadRight(24), 'bold', $v, $style)
+}
+
 function Show-IdentityMarkers {
     $roots = @($DesktopRoots)
     if ($roots.Count -eq 0) { $roots = @((Join-Path $env:APPDATA 'Claude')) }
@@ -150,29 +194,29 @@ function Show-IdentityMarkers {
     if (Test-Path -LiteralPath $cli) {
         try {
             $j = Read-Utf8Json $cli
-            Write-Host ('  CLI machineID : {0}' -f (Get-Prefix ([string](Get-JsonProp $j 'machineID'))))
-            Write-Host ('  CLI userID    : {0}' -f (Get-Prefix ([string](Get-JsonProp $j 'userID'))))
+            Write-Marker 'CLI machineID' (Get-Prefix ([string](Get-JsonProp $j 'machineID')))
+            Write-Marker 'CLI userID' (Get-Prefix ([string](Get-JsonProp $j 'userID')))
             $acct = Get-JsonProp $j 'oauthAccount'
             $uuid = Get-JsonProp $acct 'accountUuid'
             if ($uuid) {
-                Write-Host ('  CLI account   : {0}' -f (Get-Prefix ([string]$uuid)))
+                Write-Marker (Select-Text 'CLI аккаунт' 'CLI account') (Get-Prefix ([string]$uuid))
             } else {
-                Write-Host '  CLI account   : absent'
+                Write-Marker (Select-Text 'CLI аккаунт' 'CLI account') '__absent'
             }
         } catch {
-            Write-Host '  CLI .claude.json: present, unreadable'
+            Write-Marker '.claude.json' '__unreadable'
         }
     } else {
-        Write-Host '  CLI .claude.json: absent'
+        Write-Marker '.claude.json' '__absent'
     }
 
     $innerCli = Join-Path (Join-Path $env:USERPROFILE '.claude') '.claude.json'
     if (Test-Path -LiteralPath $innerCli) {
         try {
             $ij = Read-Utf8Json $innerCli
-            Write-Host ('  .claude/.claude.json machineID: {0}' -f (Get-Prefix ([string](Get-JsonProp $ij 'machineID'))))
+            Write-Marker '.claude/.claude.json' (Get-Prefix ([string](Get-JsonProp $ij 'machineID')))
         } catch {
-            Write-Host '  .claude/.claude.json: present, unreadable'
+            Write-Marker '.claude/.claude.json' '__unreadable'
         }
     }
 
@@ -180,18 +224,18 @@ function Show-IdentityMarkers {
     if (Test-Path -LiteralPath $stampPath) {
         try {
             $st = Read-Utf8Json $stampPath
-            Write-Host ('  policy stamp  : {0}' -f (Get-Prefix ([string](Get-JsonProp $st 'identity'))))
+            Write-Marker 'policy stamp' (Get-Prefix ([string](Get-JsonProp $st 'identity')))
         } catch {
-            Write-Host '  policy stamp  : present'
+            Write-Marker 'policy stamp' '__present'
         }
     }
 
     $didPath = Get-FirstExisting $roots 'ant-did'
     if ($didPath) {
         $raw = [System.IO.File]::ReadAllText($didPath)
-        Write-Host ('  ant-did       : {0}' -f (Get-Prefix $raw))
+        Write-Marker 'ant-did' (Get-Prefix $raw)
     } else {
-        Write-Host '  ant-did       : absent'
+        Write-Marker 'ant-did' '__absent'
     }
 
     $regPath = Get-FirstExisting $roots 'ant-device-registry.json'
@@ -199,9 +243,9 @@ function Show-IdentityMarkers {
         try {
             $reg = Read-Utf8Json $regPath
             $count = @($reg.PSObject.Properties).Count
-            Write-Host ('  device registry entries: {0}' -f $count)
+            Write-Marker 'device registry' (Select-Text "записей: $count" "$count entries")
         } catch {
-            Write-Host '  device registry: present, unreadable'
+            Write-Marker 'device registry' '__unreadable'
         }
     }
 
@@ -209,9 +253,9 @@ function Show-IdentityMarkers {
     if ($rcPath) {
         try {
             $rc = Read-Utf8Json $rcPath
-            Write-Host ('  telemetrySalt : {0}' -f (Get-Prefix ([string](Get-JsonProp $rc 'telemetrySalt'))))
+            Write-Marker 'telemetrySalt' (Get-Prefix ([string](Get-JsonProp $rc 'telemetrySalt')))
         } catch {
-            Write-Host '  telemetrySalt : unreadable'
+            Write-Marker 'telemetrySalt' '__unreadable'
         }
     }
 
@@ -219,9 +263,9 @@ function Show-IdentityMarkers {
     if ($ccdPath) {
         try {
             $ccd = Read-Utf8Json $ccdPath
-            Write-Host ('  ccd salt      : {0}' -f (Get-Prefix ([string](Get-JsonProp $ccd 'salt'))))
+            Write-Marker 'ccd salt' (Get-Prefix ([string](Get-JsonProp $ccd 'salt')))
         } catch {
-            Write-Host '  ccd salt      : unreadable'
+            Write-Marker 'ccd salt' '__unreadable'
         }
     }
 }
@@ -278,7 +322,7 @@ function Stop-ClaudeServices {
     if ($running.Count -eq 0) { return }
 
     foreach ($svc in $running) {
-        Write-Host ('Stopping service {0}' -f $svc.Name)
+        Write-AegisStep ((Select-Text 'Остановка службы ' 'Stopping service ') + $svc.Name)
         Stop-Service -Name $svc.Name -Force -ErrorAction SilentlyContinue
     }
 
@@ -287,7 +331,7 @@ function Stop-ClaudeServices {
 
     if (-not (Test-IsAdmin) -and -not $NoElevationPrompt) {
         $names = @($stillRunning | ForEach-Object { $_.Name })
-        Write-Host ('Requesting Administrator permission to stop service(s): {0}' -f ($names -join ', '))
+        Write-AegisNote ((Select-Text 'Запрос прав администратора для остановки служб: ' 'Requesting Administrator rights to stop services: ') + ($names -join ', ')) 'warn' 'warn'
         $escapedNames = @($names | ForEach-Object { "'" + ($_.Replace("'", "''")) + "'" }) -join ', '
         $cmd = "Stop-Service -Name @($escapedNames) -Force -ErrorAction SilentlyContinue"
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
@@ -295,7 +339,7 @@ function Stop-ClaudeServices {
         try {
             Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded) -Verb RunAs -WindowStyle Hidden -Wait -ErrorAction Stop | Out-Null
         } catch {
-            Write-Host 'Administrator elevation was declined or unavailable.'
+            Write-AegisNote (Select-Text 'Права администратора не предоставлены.' 'Administrator rights were not granted.') 'warn' 'warn'
         }
     }
 
@@ -306,7 +350,7 @@ function Stop-ClaudeServices {
     }
 
     foreach ($svc in $stillRunning) {
-        Write-Host ('WARNING: Не удалось остановить службу {0} ({1}) — нужны права администратора.' -f $svc.Name, $svc.Status)
+        Write-AegisNote ((Select-Text 'Не удалось остановить службу {0} ({1}) — нужны права администратора.' 'Could not stop service {0} ({1}) — Administrator rights are required.') -f $svc.Name, $svc.Status) 'warn' 'warn'
     }
 }
 
@@ -331,7 +375,7 @@ function Remove-Target {
 
     $item = Get-Item -LiteralPath $Path -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        Write-Host "SKIP reparse point: $Path"
+        Write-AegisNote ((Select-Text 'Пропущена символическая ссылка: ' 'Skipped reparse point: ') + $Path) 'warn' 'warn'
         return $false
     }
 
@@ -342,7 +386,7 @@ function Remove-Target {
     }
 
     if (Test-TreeHasReparsePoint $Path) {
-        Write-Host "SKIP tree that contains a junction or symlink: $Path"
+        Write-AegisNote ((Select-Text 'Пропущен каталог со ссылками внутри: ' 'Skipped folder containing links: ') + $Path) 'warn' 'warn'
         return $false
     }
 
@@ -381,7 +425,7 @@ function Clear-DesktopIdentityFields {
         [System.IO.File]::WriteAllText($Path, $json, $utf8NoBom)
         return $true
     } catch {
-        Write-Host "Could not edit $Path"
+        Write-AegisNote ((Select-Text 'Не удалось изменить ' 'Could not edit ') + $Path) 'warn' 'warn'
         return $false
     }
 }
@@ -535,99 +579,120 @@ foreach ($candidate in @($raw | Sort-Object { $_.Length })) {
     if (-not $covered) { [void]$targets.Add($candidate) }
 }
 
+function Get-TargetCategory {
+    param([string]$Path)
+    $browserDir = Join-Path $aegisHomeDir 'browser-profile'
+    if ((Test-ChildPath -Child $Path -Parent $browserDir) -or $Path.Equals($browserDir, [System.StringComparison]::OrdinalIgnoreCase)) { return 'browser' }
+    if ($Path.StartsWith((Join-Path $env:LOCALAPPDATA 'Packages'), [System.StringComparison]::OrdinalIgnoreCase)) { return 'msix' }
+    if ($Path.Equals($claudeHome, [System.StringComparison]::OrdinalIgnoreCase) -or (Test-ChildPath -Child $Path -Parent $claudeHome)) { return 'cli' }
+    if ((Split-Path -Leaf $Path) -like '.claude.json*') { return 'cli' }
+    if (Test-ChildPath -Child $Path -Parent $desktop) { return 'desktop' }
+    return 'cache'
+}
+
+function Get-CategoryTitle {
+    param([string]$Key)
+    switch ($Key) {
+        'cli'     { return 'Claude Code (CLI)' }
+        'desktop' { return 'Claude Desktop' }
+        'msix'    { return 'Claude Desktop (Microsoft Store)' }
+        'browser' { return (Select-Text 'Браузер Aegis' 'Aegis browser') }
+        default   { return (Select-Text 'Кэш и журналы' 'Caches & logs') }
+    }
+}
+
+Write-AegisHeader -Subtitle (Select-Text 'Сброс локальных идентификаторов' 'Local Identifier Reset')
 Write-Host ''
-Write-Host 'Claude local identity reset'
-Write-Host '---------------------------'
 if ($Apply) {
-    Write-Host 'Mode: APPLY (files will be deleted)'
+    Write-AegisNote (Select-Text 'Режим удаления: файлы будут удалены без дополнительного подтверждения.' 'Delete mode: files will be removed without a further prompt.') 'warn' 'warn'
 } else {
-    Write-Host 'Mode: PREVIEW (deletion starts only after you choose 1)'
+    Write-AegisNote (Select-Text 'Режим просмотра: ничего не удаляется до вашего подтверждения.' 'Preview mode: nothing is deleted until you confirm.')
 }
 if ($Force -and -not $Apply) {
-    Write-Host '-Force is ignored without -Apply.'
+    Write-AegisNote (Select-Text 'Параметр -Force без -Apply игнорируется.' '-Force is ignored without -Apply.')
 }
 
-Write-Host ''
-Write-Host 'Current markers:'
+Write-AegisSection (Select-Text 'Текущие идентификаторы' 'Current identifiers')
 Show-IdentityMarkers
 
-Write-Host ''
-Write-Host 'Targets:'
+Write-AegisSection (Select-Text 'Будет удалено' 'Will be removed')
 if ($targets.Count -eq 0) {
-    Write-Host '  nothing found'
+    Write-AegisNote (Select-Text 'Ничего не найдено — локальные идентификаторы уже отсутствуют.' 'Nothing found — local identifiers are already absent.') 'ok' 'muted'
 } else {
+    $groups = [ordered]@{ cli = @(); desktop = @(); msix = @(); browser = @(); cache = @() }
+    $grandTotal = [int64]0
     foreach ($target in $targets) {
-        $kind = 'file'
-        if (Test-Path -LiteralPath $target -PathType Container) { $kind = 'dir ' }
-        $size = Format-Bytes (Get-ByteLength $target)
-        Write-Host ('  [{0}] {1,10}  {2}' -f $kind, $size, $target)
+        $size = Get-ByteLength $target
+        $grandTotal += $size
+        $cat = Get-TargetCategory $target
+        $groups[$cat] = @($groups[$cat]) + @([PSCustomObject]@{ Path = $target; Size = $size })
     }
+    foreach ($key in @($groups.Keys)) {
+        $items = @($groups[$key])
+        if ($items.Count -eq 0) { continue }
+        $sum = [int64]0
+        foreach ($it in $items) { $sum += $it.Size }
+        $countText = Format-AegisCount $items.Count 'объект' 'объекта' 'объектов' 'item' 'items'
+        Write-AegisBadge -Status 'err' -Label (Get-CategoryTitle $key) -Detail "$countText · $(Format-Bytes $sum)"
+        foreach ($it in @($items | Sort-Object Path)) {
+            Write-AegisDetailLine ('{0,10}  {1}' -f (Format-Bytes $it.Size), $it.Path)
+        }
+    }
+    Write-Host ''
+    $totalText = Format-AegisCount $targets.Count 'объект' 'объекта' 'объектов' 'item' 'items'
+    Write-AegisLine ((Select-Text '  Всего: ' '  Total: ') + "$totalText · $(Format-Bytes $grandTotal)") 'bold'
 }
 
 $svcs = @(Get-ClaudeServices)
 $procs = @(Get-ClaudeProcesses)
-Write-Host ''
-Write-Host 'Services and processes that will be stopped:'
-if ($svcs.Count -eq 0 -and $procs.Count -eq 0) {
-    Write-Host '  none'
-} else {
+if ($svcs.Count -gt 0 -or $procs.Count -gt 0) {
+    Write-AegisSection (Select-Text 'Будут остановлены' 'Will be stopped')
     foreach ($svc in $svcs) {
-        Write-Host ('  SVC  {0} ({1})' -f $svc.Name, $svc.Status)
+        Write-AegisBadge -Status 'active' -Label (Select-Text 'Служба' 'Service') -Detail ('{0} ({1})' -f $svc.Name, $svc.Status)
     }
     foreach ($proc in $procs) {
-        Write-Host ('  PID {0}  {1}' -f $proc.ProcessId, $proc.Name)
+        Write-AegisBadge -Status 'active' -Label (Select-Text 'Процесс' 'Process') -Detail ('{0} · PID {1}' -f $proc.Name, $proc.ProcessId)
     }
 }
 
-Write-Host ''
-Write-Host 'Kept (local chats & project memory):'
-$keptShown = $false
+Write-AegisSection (Select-Text 'Сохраняется' 'Kept')
 foreach ($path in $keptPaths) {
     if (-not (Test-Path -LiteralPath $path)) { continue }
-    $keptShown = $true
-    $kind = 'file'
-    if (Test-Path -LiteralPath $path -PathType Container) { $kind = 'dir ' }
     $size = Format-Bytes (Get-ByteLength $path)
-    Write-Host ('  [{0}] {1,10}  {2}' -f $kind, $size, $path)
+    Write-AegisBadge -Status 'ok' -Label (Split-Path -Leaf $path) -Detail ('{0} · {1}' -f $size, $path)
 }
-if (-not $keptShown) { Write-Host '  none found' }
-
-Write-Host ''
-Write-Host 'Also left in place:'
-Write-Host '  %LOCALAPPDATA%\AnthropicClaude   (the app itself)'
-Write-Host '  Windows locale, timezone, public IP'
-Write-Host '  Chrome and Edge site data for claude.ai (ajs_anonymous_id)'
-Write-Host '  HKCU uninstall key'
-Write-Host '  claude_desktop_config.json will be edited, not deleted'
-Write-Host ''
-Write-Host 'Login and device IDs are removed. Local chat transcripts and project memory stay on disk.'
+Write-AegisBadge -Status 'ok' -Label 'MEMORY.md' -Detail (Select-Text 'Файлы памяти во всех проектах' 'Memory files in all projects')
+Write-AegisBadge -Status 'ok' -Label (Select-Text 'Приложение Claude' 'Claude app') -Detail '%LOCALAPPDATA%\AnthropicClaude'
+Write-AegisBadge -Status 'ok' -Label (Select-Text 'Система' 'System') -Detail (Select-Text 'Язык, часовой пояс и IP-адрес Windows' 'Windows language, timezone and IP address')
+Write-AegisBadge -Status 'ok' -Label (Select-Text 'Основной браузер' 'Main browser') -Detail (Select-Text 'Cookies Chrome и Edge для claude.ai не затрагиваются' 'Chrome and Edge cookies for claude.ai are not touched')
+Write-AegisBadge -Status 'info' -Label 'claude_desktop_config' -Detail (Select-Text 'Изменяется, а не удаляется: удаляются только идентификаторы учётных записей, MCP-серверы сохраняются' 'Edited, not deleted: only account identifiers are removed, MCP servers are kept')
 
 if (-not $Apply) {
     Write-Host ''
     while ($true) {
         try {
-            $answer = Read-Host 'Напишите 1, чтобы удалить идентификаторы, 2 чтобы выйти из программы'
+            $answer = Read-Host (Select-Text '  Введите 1, чтобы удалить идентификаторы, или 2, чтобы выйти' '  Type 1 to delete identifiers or 2 to exit')
         } catch {
-            Wait-Exit 0 'Выход из программы.'
+            Wait-Exit 0 (Select-Text 'Сброс отменён, изменения не внесены.' 'Reset canceled, nothing was changed.') 'info'
         }
         if ($answer -eq '1') { break }
-        if ($answer -eq '2' -or [string]::IsNullOrWhiteSpace($answer)) { Wait-Exit 0 'Выход из программы.' }
-        Write-Host 'Нужно 1 или 2.'
+        if ($answer -eq '2' -or [string]::IsNullOrWhiteSpace($answer)) { Wait-Exit 0 (Select-Text 'Сброс отменён, изменения не внесены.' 'Reset canceled, nothing was changed.') 'info' }
+        Write-AegisLine (Select-Text '  Введите 1 или 2.' '  Type 1 or 2.') 'warn'
     }
 }
 
-Write-Host ''
+Write-AegisSection (Select-Text 'Выполнение' 'Running')
 Stop-ClaudeServices -NoElevationPrompt:($Apply -and $Force)
 $procs = @(Get-ClaudeProcesses)
 foreach ($proc in $procs) {
-    Write-Host ('Stopping PID {0} {1}' -f $proc.ProcessId, $proc.Name)
+    Write-AegisStep ((Select-Text 'Остановка процесса ' 'Stopping process ') + ('{0} · PID {1}' -f $proc.Name, $proc.ProcessId))
     Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
 }
 if ($procs.Count -gt 0) { Start-Sleep -Seconds 2 }
 
 $failed = New-Object System.Collections.Generic.List[string]
 foreach ($target in $targets) {
-    Write-Host "Removing $target"
+    Write-AegisStep ((Select-Text 'Удаление ' 'Removing ') + $target)
     if (-not (Remove-Target $target)) {
         [void]$failed.Add($target)
     }
@@ -644,7 +709,7 @@ if ($failed.Count -gt 0) {
     }
 }
 
-Write-Host 'Editing claude_desktop_config.json'
+Write-AegisStep (Select-Text 'Обновление claude_desktop_config.json (MCP-серверы сохраняются)' 'Updating claude_desktop_config.json (MCP servers are kept)')
 foreach ($cfg in $configEdits) {
     if (Test-Path -LiteralPath $cfg) {
         if (-not (Clear-DesktopIdentityFields -Path $cfg)) {
@@ -653,15 +718,13 @@ foreach ($cfg in $configEdits) {
     }
 }
 
-Write-Host ''
-Write-Host 'Markers after wipe:'
+Write-AegisSection (Select-Text 'Идентификаторы после сброса' 'Identifiers after reset')
 Show-IdentityMarkers
 
 if ($failed.Count -eq 0) {
-    Wait-Exit 0 'Все хорошо. Локальные идентификаторы удалены.'
+    Wait-Exit 0 (Select-Text 'Готово. Локальные идентификаторы удалены.' 'Done. Local identifiers removed.') 'ok'
 }
 
-Write-Host ''
-Write-Host 'Still present:'
-foreach ($target in $failed) { Write-Host "  $target" }
-Wait-Exit 2 'Не все файлы удалились. Полностью закройте Claude и запустите этот файл ещё раз.'
+Write-AegisSection (Select-Text 'Не удалось удалить' 'Could not remove')
+foreach ($target in $failed) { Write-AegisDetailLine $target }
+Wait-Exit 2 (Select-Text 'Не все файлы удалены. Полностью закройте Claude и повторите сброс.' 'Not all files were removed. Close Claude completely and run the reset again.') 'err'

@@ -3,6 +3,13 @@ Set-StrictMode -Version 2.0
 
 $script:AegisVTEnabled = $false
 $script:AegisLang = 'ru'
+$script:AegisUnicode = $true
+$script:AegisGlyphs = @{}
+$script:AegisLabelWidth = 22
+$script:AegisBoxWidth = 68
+$script:AegisTallyOn = $false
+$script:AegisTally = @{ ok = 0; warn = 0; err = 0 }
+$script:AegisAdvice = New-Object System.Collections.Generic.List[object]
 
 function Get-AegisHome {
     if (-not [string]::IsNullOrWhiteSpace($env:AEGIS_CLAUDE_HOME)) {
@@ -27,6 +34,34 @@ function Get-AegisProp {
     return $prop.Value
 }
 
+# ---- Glyphs -----------------------------------------------------------------
+# Classic conhost uses Consolas, which has no ✓ ✗ ⚠ ℹ ❯ glyphs. Windows Terminal and
+# VS Code fall back to other fonts, so the full Unicode set is used only there.
+
+function Set-AegisGlyphSet {
+    param([bool]$Unicode)
+    $script:AegisUnicode = $Unicode
+    if ($Unicode) {
+        $script:AegisGlyphs = @{
+            ok = [string][char]0x2713; warn = [string][char]0x26A0; err = [string][char]0x2717
+            info = [string][char]0x2139; active = [string][char]0x25CF; muted = [string][char]0x25CB
+            pointer = [string][char]0x276F; step = [string][char]0x25CC; arrow = [string][char]0x2192
+        }
+    } else {
+        $script:AegisGlyphs = @{
+            ok = [string][char]0x221A; warn = '!'; err = [string][char]0x00D7
+            info = 'i'; active = [string][char]0x2022; muted = [string][char]0x25E6
+            pointer = [string][char]0x25BA; step = [string][char]0x2219; arrow = [string][char]0x2192
+        }
+    }
+}
+
+function Get-AegisGlyph {
+    param([string]$Role)
+    if ($script:AegisGlyphs.ContainsKey($Role)) { return $script:AegisGlyphs[$Role] }
+    return ' '
+}
+
 function Initialize-AegisConsole {
     try {
         [Console]::InputEncoding = [System.Text.Encoding]::UTF8
@@ -35,17 +70,26 @@ function Initialize-AegisConsole {
     }
     $OutputEncoding = [System.Text.Encoding]::UTF8
 
-    if (-not [string]::IsNullOrWhiteSpace($env:NO_COLOR)) {
-        $script:AegisVTEnabled = $false
-        return
+    $redirected = $false
+    try { $redirected = [Console]::IsOutputRedirected } catch {}
+
+    $glyphMode = [string]$env:AEGIS_GLYPHS
+    if ($glyphMode -eq 'unicode') {
+        Set-AegisGlyphSet $true
+    } elseif ($glyphMode -eq 'safe') {
+        Set-AegisGlyphSet $false
+    } else {
+        $modernTerminal = (-not [string]::IsNullOrWhiteSpace($env:WT_SESSION)) -or (-not [string]::IsNullOrWhiteSpace($env:TERM_PROGRAM))
+        Set-AegisGlyphSet ($modernTerminal -or $redirected)
     }
 
-    try {
-        if ([Console]::IsOutputRedirected) {
-            $script:AegisVTEnabled = $false
-            return
-        }
-    } catch {
+    if (-not $redirected) {
+        try { $Host.UI.RawUI.WindowTitle = 'Aegis Claude v2.0' } catch {}
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($env:NO_COLOR) -or $redirected) {
+        $script:AegisVTEnabled = $false
+        return
     }
 
     try {
@@ -74,6 +118,8 @@ public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
         }
     }
 }
+
+# ---- Language ---------------------------------------------------------------
 
 function Initialize-AegisLanguage {
     param([string]$RequestedLang = '')
@@ -130,6 +176,8 @@ function Select-Text {
     return $Ru
 }
 
+# ---- Low-level output -------------------------------------------------------
+
 function Format-Ansi {
     param(
         [string]$Text,
@@ -154,6 +202,24 @@ function Format-Ansi {
     return "$code$Text$esc[0m"
 }
 
+function Get-AegisConsoleColor {
+    param([string]$Style)
+    switch ($Style) {
+        'accent'  { return 'DarkYellow' }
+        'accentB' { return 'Yellow' }
+        'ok'      { return 'Green' }
+        'warn'    { return 'Yellow' }
+        'err'     { return 'Red' }
+        'info'    { return 'Cyan' }
+        'muted'   { return 'DarkGray' }
+        'border'  { return 'DarkGray' }
+        'bold'    { return 'White' }
+        'select'  { return 'Yellow' }
+        'active'  { return 'DarkYellow' }
+        default   { return $null }
+    }
+}
+
 function Write-AegisLine {
     param(
         [string]$Text = '',
@@ -163,25 +229,137 @@ function Write-AegisLine {
         Write-Host (Format-Ansi -Text $Text -Style $Style)
         return
     }
-    $fg = switch ($Style) {
-        'accent'  { 'DarkYellow' }
-        'accentB' { 'Yellow' }
-        'ok'      { 'Green' }
-        'warn'    { 'Yellow' }
-        'err'     { 'Red' }
-        'info'    { 'Cyan' }
-        'muted'   { 'DarkGray' }
-        'border'  { 'DarkGray' }
-        'bold'    { 'White' }
-        'select'  { 'Yellow' }
-        default   { $null }
-    }
+    $fg = Get-AegisConsoleColor $Style
     if ($fg) {
         Write-Host $Text -ForegroundColor $fg
     } else {
         Write-Host $Text
     }
 }
+
+function Write-AegisSegments {
+    # Writes one line made of (text, style) pairs.
+    param([object[]]$Segments)
+    if ($script:AegisVTEnabled) {
+        $sb = New-Object System.Text.StringBuilder
+        for ($i = 0; $i -lt $Segments.Count; $i += 2) {
+            [void]$sb.Append((Format-Ansi -Text ([string]$Segments[$i]) -Style ([string]$Segments[$i + 1])))
+        }
+        Write-Host $sb.ToString()
+        return
+    }
+    for ($i = 0; $i -lt $Segments.Count; $i += 2) {
+        $txt = [string]$Segments[$i]
+        $fg = Get-AegisConsoleColor ([string]$Segments[$i + 1])
+        $last = ($i + 2 -ge $Segments.Count)
+        if ($fg) {
+            Write-Host $txt -ForegroundColor $fg -NoNewline:(-not $last)
+        } else {
+            Write-Host $txt -NoNewline:(-not $last)
+        }
+    }
+}
+
+function Get-AegisConsoleWidth {
+    try {
+        if ([Console]::IsOutputRedirected) { return 240 }
+        $w = [Console]::WindowWidth
+        if ($w -ge 40) { return $w }
+    } catch {
+    }
+    return 120
+}
+
+function Split-AegisText {
+    # Word-wraps text to the given width (hard-splits words longer than the width).
+    param([string]$Text, [int]$Width)
+    if ($Width -lt 10) { $Width = 10 }
+    $lines = New-Object System.Collections.Generic.List[string]
+    if ([string]::IsNullOrEmpty($Text)) { [void]$lines.Add(''); return @($lines.ToArray()) }
+    $current = ''
+    foreach ($word in ($Text -split ' ')) {
+        $w = $word
+        while ($w.Length -gt $Width) {
+            if ($current.Length -gt 0) { [void]$lines.Add($current); $current = '' }
+            [void]$lines.Add($w.Substring(0, $Width))
+            $w = $w.Substring($Width)
+        }
+        if ($current.Length -eq 0) {
+            $current = $w
+        } elseif (($current.Length + 1 + $w.Length) -le $Width) {
+            $current = "$current $w"
+        } else {
+            [void]$lines.Add($current)
+            $current = $w
+        }
+    }
+    if ($current.Length -gt 0 -or $lines.Count -eq 0) { [void]$lines.Add($current) }
+    return @($lines.ToArray())
+}
+
+function Limit-AegisText {
+    param([string]$Text, [int]$Max)
+    if ($Max -lt 2 -or $Text.Length -le $Max) { return $Text }
+    return $Text.Substring(0, $Max - 1).TrimEnd() + [char]0x2026
+}
+
+# ---- Verdict (summary after diagnostics) ------------------------------------
+
+function Reset-AegisVerdict {
+    $script:AegisTally = @{ ok = 0; warn = 0; err = 0 }
+    $script:AegisAdvice.Clear()
+    $script:AegisTallyOn = $true
+}
+
+function Add-AegisAdvice {
+    param(
+        [string]$ProblemRu, [string]$ProblemEn,
+        [string]$ActionRu, [string]$ActionEn,
+        [ValidateSet('warn', 'err')][string]$Severity = 'warn'
+    )
+    if (-not $script:AegisTallyOn) { return }
+    $problem = Select-Text $ProblemRu $ProblemEn
+    foreach ($a in $script:AegisAdvice) {
+        if ($a.Problem -eq $problem) { return }
+    }
+    [void]$script:AegisAdvice.Add([PSCustomObject]@{
+        Problem  = $problem
+        Action   = (Select-Text $ActionRu $ActionEn)
+        Severity = $Severity
+    })
+}
+
+function Write-AegisVerdict {
+    $t = $script:AegisTally
+    $script:AegisTallyOn = $false
+    Write-AegisSection (Select-Text 'Итог' 'Summary')
+    if ($t.err -eq 0 -and $t.warn -eq 0) {
+        Write-AegisSegments @(("  " + (Get-AegisGlyph 'ok') + ' '), 'ok', (Select-Text "Все проверки пройдены ($($t.ok))" "All checks passed ($($t.ok))"), 'bold')
+        return
+    }
+    if ($t.err -eq 0) {
+        $head = Select-Text "Замечаний: $($t.warn) · пройдено: $($t.ok)" "Warnings: $($t.warn) · passed: $($t.ok)"
+        Write-AegisSegments @(("  " + (Get-AegisGlyph 'warn') + ' '), 'warn', $head, 'bold')
+    } else {
+        $head = Select-Text "Проблем: $($t.err) · замечаний: $($t.warn) · пройдено: $($t.ok)" "Problems: $($t.err) · warnings: $($t.warn) · passed: $($t.ok)"
+        Write-AegisSegments @(("  " + (Get-AegisGlyph 'err') + ' '), 'err', $head, 'bold')
+    }
+    $width = (Get-AegisConsoleWidth) - 10
+    $n = 0
+    foreach ($a in ($script:AegisAdvice | Sort-Object @{ Expression = { if ($_.Severity -eq 'err') { 0 } else { 1 } } })) {
+        $n++
+        Write-Host ''
+        $num = ('    {0}. ' -f $n)
+        $pLines = @(Split-AegisText $a.Problem $width)
+        Write-AegisSegments @($num, 'muted', $pLines[0], $a.Severity)
+        for ($i = 1; $i -lt $pLines.Count; $i++) { Write-AegisLine ((' ' * $num.Length) + $pLines[$i]) $a.Severity }
+        $aLines = @(Split-AegisText $a.Action ($width - 2))
+        Write-AegisSegments @(((' ' * $num.Length) + (Get-AegisGlyph 'arrow') + ' '), 'accent', $aLines[0], 'default')
+        for ($i = 1; $i -lt $aLines.Count; $i++) { Write-AegisLine ((' ' * ($num.Length + 2)) + $aLines[$i]) }
+    }
+}
+
+# ---- Building blocks --------------------------------------------------------
 
 function Write-AegisBadge {
     param(
@@ -190,86 +368,165 @@ function Write-AegisBadge {
         [string]$Label,
         [string]$Detail = ''
     )
-    $icon = switch ($Status) {
-        'ok'     { [char]0x2713 } # ✓
-        'warn'   { [char]0x26A0 } # ⚠
-        'err'    { [char]0x2717 } # ✗
-        'info'   { [char]0x2139 } # ℹ
-        'active' { [char]0x25CF } # ●
-        default  { [char]0x25CB } # ○
+    if ($script:AegisTallyOn -and $Status -in @('ok', 'warn', 'err')) {
+        $script:AegisTally[$Status] = [int]$script:AegisTally[$Status] + 1
     }
-    $style = if ($Status -eq 'active') { 'accent' } else { $Status }
-    $paddedLabel = $Label.PadRight(22)
-    if ($script:AegisVTEnabled) {
-        $iconStr = Format-Ansi -Text "  $icon " -Style $style
-        $lblStr  = Format-Ansi -Text $paddedLabel -Style 'bold'
-        $detStr  = if ([string]::IsNullOrWhiteSpace($Detail)) { '' } else { Format-Ansi -Text $Detail -Style $(if ($Status -in @('warn', 'err')) { $style } else { 'default' }) }
-        Write-Host ("$iconStr$lblStr $detStr")
-    } else {
-        $fg = switch ($Status) {
-            'ok'     { 'Green' }
-            'warn'   { 'Yellow' }
-            'err'    { 'Red' }
-            'active' { 'Yellow' }
-            'info'   { 'Cyan' }
-            default  { 'Gray' }
-        }
-        Write-Host -NoNewline "  $icon " -ForegroundColor $fg
-        Write-Host -NoNewline "$paddedLabel " -ForegroundColor White
-        if ($Status -in @('warn', 'err')) {
-            Write-Host $Detail -ForegroundColor $fg
-        } else {
-            Write-Host $Detail
-        }
+    $icon = Get-AegisGlyph $Status
+    $iconStyle = if ($Status -eq 'active') { 'accent' } else { $Status }
+    $detailStyle = switch ($Status) { 'warn' { 'warn' } 'err' { 'err' } 'muted' { 'muted' } default { 'default' } }
+
+    $paddedLabel = if ($Label.Length -lt $script:AegisLabelWidth) { $Label.PadRight($script:AegisLabelWidth) } else { $Label }
+    $indent = 4 + $paddedLabel.Length + 1
+    $avail = [Math]::Max(24, (Get-AegisConsoleWidth) - $indent - 1)
+    $lines = @(Split-AegisText $Detail $avail)
+
+    Write-AegisSegments @("  $icon ", $iconStyle, "$paddedLabel ", 'bold', $lines[0], $detailStyle)
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        Write-AegisSegments @((' ' * $indent), 'default', $lines[$i], $detailStyle)
     }
+}
+
+function Write-AegisNote {
+    # Muted informational line with a glyph, e.g. "  ℹ text" (wrapped with indent).
+    param([string]$Text, [string]$Role = 'info', [string]$Style = 'muted')
+    $avail = [Math]::Max(24, (Get-AegisConsoleWidth) - 6)
+    $lines = @(Split-AegisText $Text $avail)
+    $roleStyle = if ($Role -eq 'warn') { 'warn' } elseif ($Role -eq 'ok') { 'ok' } elseif ($Role -eq 'err') { 'err' } else { $Style }
+    Write-AegisSegments @(("  " + (Get-AegisGlyph $Role) + ' '), $roleStyle, $lines[0], $Style)
+    for ($i = 1; $i -lt $lines.Count; $i++) { Write-AegisLine ('    ' + $lines[$i]) $Style }
+}
+
+function Write-AegisDetailLine {
+    # Indented muted sub-line under a badge: "      · text"
+    param([string]$Text)
+    Write-AegisLine ('      ' + [char]0x00B7 + ' ' + $Text) 'muted'
+}
+
+function Write-AegisStep {
+    param([string]$Text)
+    Write-AegisLine ('  ' + (Get-AegisGlyph 'step') + ' ' + $Text) 'muted'
 }
 
 function Write-AegisHeader {
     param([string]$Subtitle = '')
+    $inner = $script:AegisBoxWidth
     $langBadge = '[' + $script:AegisLang.ToUpperInvariant() + ']'
     $titleText = 'AEGIS CLAUDE v2.0'
     $tagText = if ([string]::IsNullOrWhiteSpace($Subtitle)) {
-        Select-Text 'Защита среды, сети и идентификаторов Claude' 'Identity, Network & Runtime Guard for Claude'
+        Select-Text 'Защита среды, сети и ID Claude' 'Runtime, Network & Identity Guard'
     } else {
         $Subtitle
     }
 
-    $innerWidth = 68
-    $topLine    = '  ' + [char]0x256D + ([string]::new([char]0x2500, $innerWidth)) + [char]0x256E
-    $bottomLine = '  ' + [char]0x2570 + ([string]::new([char]0x2500, $innerWidth)) + [char]0x256F
+    $prefix = "  $titleText  " + [char]0x00B7 + '  '
+    $maxTag = $inner - $prefix.Length - $langBadge.Length - 2 - 1
+    $tagText = Limit-AegisText $tagText $maxTag
+    $padCount = [Math]::Max(1, $inner - $prefix.Length - $tagText.Length - $langBadge.Length - 2)
+    $spaces = ' ' * $padCount
 
-    $plainLeft = "  $titleText  " + [char]0x00B7 + "  $tagText"
-    if ($plainLeft.Length -gt ($innerWidth - 7)) {
-        $plainLeft = $plainLeft.Substring(0, $innerWidth - 7)
-    }
-    $padCount = [Math]::Max(1, $innerWidth - $plainLeft.Length - $langBadge.Length - 2)
-    $spaces = [string]::new(' ', $padCount)
-
+    $h = [string][char]0x2500
     Write-Host ''
-    Write-AegisLine $topLine 'border'
-    if ($script:AegisVTEnabled) {
-        $bL = Format-Ansi ('  ' + [char]0x2502) 'border'
-        $bR = Format-Ansi ([string][char]0x2502) 'border'
-        $t1 = Format-Ansi "  $titleText" 'accentB'
-        $dot = Format-Ansi ('  ' + [char]0x00B7 + '  ') 'muted'
-        $t2 = Format-Ansi $tagText 'bold'
-        $lb = Format-Ansi "$langBadge  " 'muted'
-        Write-Host "$bL$t1$dot$t2$spaces$lb$bR"
-    } else {
-        Write-Host ('  ' + [char]0x2502 + $plainLeft + $spaces + $langBadge + '  ' + [char]0x2502) -ForegroundColor Yellow
-    }
-    Write-AegisLine $bottomLine 'border'
+    Write-AegisLine ('  ' + [char]0x256D + ($h * $inner) + [char]0x256E) 'border'
+    Write-AegisSegments @(
+        ('  ' + [char]0x2502), 'border',
+        "  $titleText", 'accentB',
+        ('  ' + [char]0x00B7 + '  '), 'muted',
+        $tagText, 'bold',
+        $spaces, 'default',
+        "$langBadge  ", 'muted',
+        ([string][char]0x2502), 'border'
+    )
+    Write-AegisLine ('  ' + [char]0x2570 + ($h * $inner) + [char]0x256F) 'border'
 }
 
 function Write-AegisSection {
     param([string]$Title)
     Write-Host ''
-    $bar = [string]::new([char]0x2500, [Math]::Max(4, 66 - $Title.Length))
-    if ($script:AegisVTEnabled) {
-        Write-Host ('  ' + (Format-Ansi $Title 'accentB') + ' ' + (Format-Ansi $bar 'border'))
-    } else {
-        Write-Host "  $Title $bar" -ForegroundColor DarkYellow
+    $bar = ([string][char]0x2500) * [Math]::Max(4, $script:AegisBoxWidth - 2 - $Title.Length)
+    Write-AegisSegments @('  ', 'default', $Title, 'accentB', ' ', 'default', $bar, 'border')
+}
+
+function Write-AegisRule {
+    Write-AegisLine ('  ' + (([string][char]0x2500) * $script:AegisBoxWidth)) 'border'
+}
+
+# ---- Human-readable statuses ------------------------------------------------
+
+function Get-AegisLeakText {
+    param([ValidateSet('ipv6', 'udp', 'dns')][string]$Kind, [string]$Status)
+    switch ($Kind) {
+        'ipv6' {
+            switch ($Status) {
+                'not_available'          { return (Select-Text 'отключён' 'off') }
+                'same_as_https'          { return (Select-Text 'через VPN' 'via VPN') }
+                'same_country_dualstack' { return (Select-Text 'тот же регион' 'same region') }
+                default                  { return (Select-Text 'УТЕЧКА' 'LEAK') }
+            }
+        }
+        'udp' {
+            switch ($Status) {
+                'not_available' { return (Select-Text 'закрыт' 'blocked') }
+                'same_as_https' { return (Select-Text 'через VPN' 'via VPN') }
+                default         { return (Select-Text 'в обход прокси' 'bypasses proxy') }
+            }
+        }
+        'dns' {
+            switch ($Status) {
+                'same_country'                  { return (Select-Text 'совпадает' 'matches') }
+                'country_mismatch'              { return (Select-Text 'УТЕЧКА' 'LEAK') }
+                'different_country_non_blocked' { return (Select-Text 'глобальный' 'global') }
+                'observed'                      { return (Select-Text 'проверен' 'verified') }
+                default                         { return (Select-Text 'н/д' 'n/a') }
+            }
+        }
     }
+    return $Status
+}
+
+function Get-AegisInstallKindText {
+    param([string]$Kind)
+    switch ($Kind) {
+        'squirrel'     { return (Select-Text 'стандартная версия' 'standard install') }
+        'squirrel_app' { return (Select-Text 'стандартная версия' 'standard install') }
+        'msix_exe'     { return 'Microsoft Store' }
+        'msix_shell'   { return 'Microsoft Store' }
+        default        { return $Kind }
+    }
+}
+
+function Get-AegisBackupReasonText {
+    param([string]$Reason)
+    switch ($Reason) {
+        'runtime-guard' { return (Select-Text 'Защита среды' 'Runtime Guard') }
+        'repair'        { return (Select-Text 'Исправление настроек' 'Config repair') }
+        default         { return $Reason }
+    }
+}
+
+function Format-AegisLocalTime {
+    param([string]$IsoUtc)
+    if ([string]::IsNullOrWhiteSpace($IsoUtc)) { return '—' }
+    try {
+        $dt = [DateTime]::Parse($IsoUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
+        $local = $dt.ToLocalTime()
+        if ($script:AegisLang -eq 'en') { return $local.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) }
+        return $local.ToString('dd.MM.yyyy HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+    } catch {
+        return $IsoUtc
+    }
+}
+
+function Format-AegisCount {
+    # Russian plural forms: 1 файл, 2 файла, 5 файлов
+    param([int]$N, [string]$One, [string]$Few, [string]$Many, [string]$EnOne, [string]$EnMany)
+    if ($script:AegisLang -eq 'en') {
+        if ($N -eq 1) { return "$N $EnOne" }
+        return "$N $EnMany"
+    }
+    $m10 = $N % 10; $m100 = $N % 100
+    if ($m10 -eq 1 -and $m100 -ne 11) { return "$N $One" }
+    if ($m10 -ge 2 -and $m10 -le 4 -and ($m100 -lt 12 -or $m100 -gt 14)) { return "$N $Few" }
+    return "$N $Many"
 }
 
 function Format-MaskedIP {
@@ -289,6 +546,8 @@ function Format-MaskedIP {
     return 'masked'
 }
 
+# ---- Input ------------------------------------------------------------------
+
 function Test-InteractiveConsole {
     try {
         if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
@@ -299,6 +558,64 @@ function Test-InteractiveConsole {
     } catch {
         return $false
     }
+}
+
+function Write-AegisMenuBlock {
+    param([array]$Items, [int]$Selected)
+    $width = Get-AegisConsoleWidth
+    $clearTo = [Math]::Max(1, $width - 1)
+    $esc = [char]27
+
+    $emit = {
+        param([object[]]$Segs, [int]$VisibleLen)
+        if ($script:AegisVTEnabled) {
+            $sb = New-Object System.Text.StringBuilder
+            for ($k = 0; $k -lt $Segs.Count; $k += 2) {
+                [void]$sb.Append((Format-Ansi -Text ([string]$Segs[$k]) -Style ([string]$Segs[$k + 1])))
+            }
+            [void]$sb.Append("$esc[K")
+            Write-Host $sb.ToString()
+        } else {
+            $padding = ' ' * [Math]::Max(0, $clearTo - $VisibleLen)
+            $all = New-Object System.Collections.Generic.List[object]
+            foreach ($s in $Segs) { [void]$all.Add($s) }
+            [void]$all.Add($padding); [void]$all.Add('default')
+            Write-AegisSegments $all.ToArray()
+        }
+    }
+
+    $rule = '  ' + (([string][char]0x2500) * $script:AegisBoxWidth)
+    & $emit @($rule, 'border') $rule.Length
+
+    $rowWidth = $script:AegisBoxWidth
+    for ($i = 0; $i -lt $Items.Count; $i++) {
+        $item = $Items[$i]
+        $isSel = ($i -eq $Selected)
+        if ($isSel) {
+            $text = Limit-AegisText (' ' + (Get-AegisGlyph 'pointer') + " [$($item.Key)] $($item.Label)") ([Math]::Max(20, $width - 4))
+            $row = $text.PadRight([Math]::Min($rowWidth, [Math]::Max($text.Length, $width - 4)))
+            if ($script:AegisVTEnabled) {
+                & $emit @(' ', 'default', $row, 'select') ($row.Length + 1)
+            } else {
+                $padding = ' ' * [Math]::Max(0, $clearTo - $row.Length - 1)
+                Write-Host ' ' -NoNewline
+                Write-Host $row -NoNewline -ForegroundColor Black -BackgroundColor DarkYellow
+                Write-Host $padding
+            }
+            $hint = if ([string]::IsNullOrWhiteSpace($item.Hint)) { '' } else { Limit-AegisText ([string]$item.Hint) ([Math]::Max(20, $width - 9)) }
+            & $emit @(('      ' + $hint), 'muted') (6 + $hint.Length)
+        } else {
+            $text = Limit-AegisText ("    [$($item.Key)] $($item.Label)") ([Math]::Max(20, $width - 2))
+            & $emit @($text, 'default') $text.Length
+        }
+    }
+
+    & $emit @($rule, 'border') $rule.Length
+    $footer = Select-Text `
+        '  [↑/↓] Навигация  ·  [Enter] Выбрать  ·  [1–7] Быстрый выбор  ·  [L] Рус/Eng  ·  [Esc] Выход' `
+        '  [↑/↓] Navigate  ·  [Enter] Select  ·  [1–7] Quick select  ·  [L] Eng/Рус  ·  [Esc] Quit'
+    $footer = Limit-AegisText $footer ([Math]::Max(20, $width - 2))
+    & $emit @($footer, 'muted') $footer.Length
 }
 
 function Read-AegisMenuChoice {
@@ -322,7 +639,7 @@ function Read-AegisMenuChoice {
         }
         if ([string]::IsNullOrWhiteSpace($ans)) { return 'quit' }
         $ansTrim = $ans.Trim().ToLowerInvariant()
-        if ($ansTrim -eq 'l') { return 'lang' }
+        if ($ansTrim -in @('l', 'д')) { return 'lang' }
         foreach ($item in $Items) {
             if ($item.Key.ToLowerInvariant() -eq $ansTrim) { return $item.Id }
         }
@@ -337,68 +654,50 @@ function Read-AegisMenuChoice {
     } catch {
     }
 
+    $needFull = $true
+    $menuTop = 0
+    $lastWidth = 0
     try {
         while ($true) {
-            try { Clear-Host } catch { Write-Host "`n`n" }
-            if ($null -ne $RenderDashboard) {
-                & $RenderDashboard
-            }
-            Write-Host ''
-            Write-AegisLine ('  ' + [string]::new([char]0x2500, 68)) 'border'
-
-            for ($i = 0; $i -lt $Items.Count; $i++) {
-                $item = $Items[$i]
-                $isSel = ($i -eq $selected)
-                $pointer = if ($isSel) { [string][char]0x276F } else { ' ' }
-                $line = ('  {0} [{1}] {2}' -f $pointer, $item.Key, $item.Label)
-                if ($isSel) {
-                    if ($script:AegisVTEnabled) {
-                        Write-Host ('  ' + (Format-Ansi "$pointer [$($item.Key)] $($item.Label)" 'accentB'))
-                        if (-not [string]::IsNullOrWhiteSpace($item.Hint)) {
-                            Write-Host ('        ' + (Format-Ansi $item.Hint 'muted'))
-                        }
-                    } else {
-                        Write-Host $line -ForegroundColor Yellow
-                        if (-not [string]::IsNullOrWhiteSpace($item.Hint)) {
-                            Write-Host ('        ' + $item.Hint) -ForegroundColor DarkGray
-                        }
-                    }
-                } else {
-                    Write-AegisLine $line 'default'
+            $width = Get-AegisConsoleWidth
+            if ($needFull -or $width -ne $lastWidth) {
+                try { Clear-Host } catch { Write-Host "`n`n" }
+                if ($null -ne $RenderDashboard) { & $RenderDashboard }
+                Write-Host ''
+                try { $menuTop = [Console]::CursorTop } catch { $menuTop = -1 }
+                $lastWidth = $width
+                $needFull = $false
+            } elseif ($menuTop -ge 0) {
+                try {
+                    [Console]::SetCursorPosition(0, $menuTop)
+                } catch {
+                    $needFull = $true
+                    continue
                 }
+            } else {
+                $needFull = $true
+                continue
             }
 
-            Write-AegisLine ('  ' + [string]::new([char]0x2500, 68)) 'border'
-            $footer = Select-Text `
-                '  [↑/↓] Навигация  ·  [Enter] Выбрать  ·  [1..7] Быстрый выбор  ·  [L] Рус/Eng  ·  [Q] Выход' `
-                '  [↑/↓] Navigate   ·  [Enter] Select   ·  [1..7] Quick key      ·  [L] Eng/Рус  ·  [Q] Quit'
-            Write-AegisLine $footer 'muted'
+            Write-AegisMenuBlock -Items $Items -Selected $selected
 
             $keyInfo = [Console]::ReadKey($true)
             switch ($keyInfo.Key) {
-                'UpArrow' {
-                    $selected = ($selected - 1 + $Items.Count) % $Items.Count
-                }
-                'DownArrow' {
-                    $selected = ($selected + 1) % $Items.Count
-                }
-                'Enter' {
-                    return $Items[$selected].Id
-                }
-                'Escape' {
-                    return 'quit'
-                }
-                default {
-                    $ch = [string]$keyInfo.KeyChar
-                    if (-not [string]::IsNullOrEmpty($ch)) {
-                        $lower = $ch.ToLowerInvariant()
-                        if ($lower -eq 'l' -or $lower -eq 'д') { return 'lang' }
-                        if ($lower -eq 'q' -or $lower -eq 'й') { return 'quit' }
-                        for ($j = 0; $j -lt $Items.Count; $j++) {
-                            if ($Items[$j].Key.ToLowerInvariant() -eq $lower) {
-                                return $Items[$j].Id
-                            }
-                        }
+                'UpArrow'   { $selected = ($selected - 1 + $Items.Count) % $Items.Count; continue }
+                'DownArrow' { $selected = ($selected + 1) % $Items.Count; continue }
+                'Home'      { $selected = 0; continue }
+                'End'       { $selected = $Items.Count - 1; continue }
+                'Enter'     { return $Items[$selected].Id }
+                'Escape'    { return 'quit' }
+            }
+            $ch = [string]$keyInfo.KeyChar
+            if (-not [string]::IsNullOrEmpty($ch)) {
+                $lower = $ch.ToLowerInvariant()
+                if ($lower -eq 'l' -or $lower -eq 'д') { return 'lang' }
+                if ($lower -eq 'q' -or $lower -eq 'й') { return 'quit' }
+                for ($j = 0; $j -lt $Items.Count; $j++) {
+                    if ($Items[$j].Key.ToLowerInvariant() -eq $lower) {
+                        return $Items[$j].Id
                     }
                 }
             }
@@ -425,14 +724,22 @@ function Read-AegisConfirm {
         } else {
             Write-Host -NoNewline "  ? $msg $suffix " -ForegroundColor Yellow
         }
-        $k = [Console]::ReadKey($false)
-        Write-Host ''
-        if ($k.Key -eq 'Enter') { return $DefaultYes }
-        if ($k.Key -eq 'Escape') { return $false }
-        $c = ([string]$k.KeyChar).ToLowerInvariant()
-        if ($c -in @('y', '1', 'д', 'н')) { return $true }
-        if ($c -in @('n', '2', 'q', 'т')) { return $false }
-        return $DefaultYes
+        while ($true) {
+            $k = [Console]::ReadKey($true)
+            $result = $null
+            if ($k.Key -eq 'Enter') { $result = $DefaultYes }
+            elseif ($k.Key -eq 'Escape') { $result = $false }
+            else {
+                $c = ([string]$k.KeyChar).ToLowerInvariant()
+                if ($c -in @('y', '1', 'д', 'н')) { $result = $true }
+                elseif ($c -in @('n', '2', 'q', 'т', 'й')) { $result = $false }
+            }
+            if ($null -ne $result) {
+                $answer = if ($result) { Select-Text 'да' 'yes' } else { Select-Text 'нет' 'no' }
+                Write-AegisLine $answer 'bold'
+                return $result
+            }
+        }
     }
     try {
         $ans = Read-Host "  $msg $suffix"
@@ -443,10 +750,46 @@ function Read-AegisConfirm {
     }
 }
 
+function Read-AegisIndex {
+    # Returns a 0-based index, or -1 when canceled. Enter selects $Default.
+    param([int]$Count, [int]$Default = 0)
+    $max = [Math]::Min(9, $Count)
+    $msg = Select-Text "Выберите копию [1–$max], Enter — последняя, Esc — отмена:" "Choose a backup [1–$max], Enter = latest, Esc = cancel:"
+    if (Test-InteractiveConsole) {
+        Write-Host ''
+        if ($script:AegisVTEnabled) {
+            Write-Host -NoNewline ('  ' + (Format-Ansi '?' 'accentB') + " $msg ")
+        } else {
+            Write-Host -NoNewline "  ? $msg " -ForegroundColor Yellow
+        }
+        while ($true) {
+            $k = [Console]::ReadKey($true)
+            if ($k.Key -eq 'Enter') { Write-AegisLine ([string]($Default + 1)) 'bold'; return $Default }
+            if ($k.Key -eq 'Escape') { Write-AegisLine (Select-Text 'отмена' 'cancel') 'muted'; return -1 }
+            $c = ([string]$k.KeyChar).ToLowerInvariant()
+            if ($c -in @('q', 'й')) { Write-AegisLine (Select-Text 'отмена' 'cancel') 'muted'; return -1 }
+            $n = 0
+            if ([int]::TryParse($c, [ref]$n) -and $n -ge 1 -and $n -le $max) {
+                Write-AegisLine $c 'bold'
+                return ($n - 1)
+            }
+        }
+    }
+    try {
+        $ans = Read-Host "  $msg"
+        if ([string]::IsNullOrWhiteSpace($ans)) { return $Default }
+        $n = 0
+        if ([int]::TryParse($ans.Trim(), [ref]$n) -and $n -ge 1 -and $n -le $max) { return ($n - 1) }
+        return -1
+    } catch {
+        return -1
+    }
+}
+
 function Wait-AegisKey {
     param([bool]$Skip = $false)
     if ($Skip) { return }
-    $msg = Select-Text '  Нажмите любую клавишу, чтобы вернуться в меню...' '  Press any key to return to the menu...'
+    $msg = Select-Text '  Нажмите любую клавишу, чтобы вернуться в меню…' '  Press any key to return to the menu…'
     Write-Host ''
     if (Test-InteractiveConsole) {
         Write-AegisLine $msg 'muted'

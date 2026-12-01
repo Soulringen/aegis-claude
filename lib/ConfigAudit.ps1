@@ -239,7 +239,7 @@ function Test-AegisEndpointUrl {
             Severity   = 'err'
             Code       = 'configuration.endpoint_invalid'
             Path       = $SourceLabel
-            MessageRu  = "Некорректный URL кастомного API-шлюза в $SourceLabel"
+            MessageRu  = "Некорректный URL стороннего API-шлюза в $SourceLabel"
             MessageEn  = "Malformed custom API endpoint URL in $SourceLabel"
             Repairable = $false
         }
@@ -249,7 +249,7 @@ function Test-AegisEndpointUrl {
             Severity   = 'err'
             Code       = 'configuration.endpoint_credentials'
             Path       = $SourceLabel
-            MessageRu  = "В URL шлюза ($SourceLabel) зашиты открытые учётные данные"
+            MessageRu  = "В URL шлюза ($SourceLabel) учётные данные указаны в открытом виде"
             MessageEn  = "Embedded credentials found in endpoint URL ($SourceLabel)"
             Repairable = $false
         }
@@ -259,7 +259,7 @@ function Test-AegisEndpointUrl {
             Severity   = 'err'
             Code       = 'configuration.endpoint_insecure'
             Path       = $SourceLabel
-            MessageRu  = "Кастомный шлюз ($($u.Host)) использует незашифрованный HTTP"
+            MessageRu  = "Сторонний API-шлюз ($($u.Host)) использует незашифрованный HTTP"
             MessageEn  = "Custom endpoint ($($u.Host)) uses unencrypted HTTP"
             Repairable = $false
         }

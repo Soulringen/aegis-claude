@@ -645,14 +645,16 @@ function Invoke-AegisNetworkCheck {
         [bool]$PersistObservation = $false,
         [scriptblock]$OnStep = $null
     )
+    $stepState = @{ N = 0; Total = 4 }
     $notify = {
         param([string]$Ru, [string]$En)
+        $stepState.N = [int]$stepState.N + 1
         if ($null -ne $OnStep) {
-            & $OnStep (Select-Text $Ru $En)
+            & $OnStep ('[{0}/{1}] {2}' -f $stepState.N, $stepState.Total, (Select-Text $Ru $En))
         }
     }
 
-    & $notify 'Проверка системного прокси и маршрутов Cloudflare (System vs Direct)...' 'Checking system proxy and Cloudflare egress (System vs Direct)...'
+    & $notify 'Проверка системного прокси и выхода через Cloudflare…' 'Checking system proxy and Cloudflare egress…'
     $sysProxy = Get-AegisSystemProxy
 
     $sysTrace = $null
@@ -661,7 +663,7 @@ function Invoke-AegisNetworkCheck {
     }
     $directTrace = Invoke-AegisCloudflareTrace -RouteMode 'direct' -SysProxy $null
 
-    & $notify 'Проверка доступности api.anthropic.com без траты квоты...' 'Probing api.anthropic.com route without spending tokens...'
+    & $notify 'Проверка доступности api.anthropic.com без расхода токенов…' 'Probing api.anthropic.com without spending tokens…'
     $sysAnthropic = $null
     if ($sysProxy.Configured) {
         $sysAnthropic = Test-AegisAnthropicRoute -RouteMode 'system' -SysProxy $sysProxy
@@ -706,11 +708,11 @@ function Invoke-AegisNetworkCheck {
     $egressLoc = if ($null -ne $chosenTrace -and $chosenTrace.Ok) { $chosenTrace.Loc } else { '' }
     $egressColo = if ($null -ne $chosenTrace -and $chosenTrace.Ok) { $chosenTrace.Colo } else { '' }
 
-    & $notify 'Анализ репутации выходного IP, ASN и часового пояса...' 'Inspecting IP reputation, ASN type, and GeoIP timezone...'
+    & $notify 'Анализ репутации IP-адреса, ASN и часового пояса…' 'Inspecting IP reputation, ASN and GeoIP timezone…'
     $reputation = Get-AegisIpReputation -EgressIp $egressIp -RouteMode $chosenRoute -SysProxy $sysProxy
     $region = Get-AegisGeoRegion -CloudflareLoc $egressLoc -RouteMode $chosenRoute -SysProxy $sysProxy -IpApiTimezone $reputation.Timezone -IpApiCountry $reputation.Country
 
-    & $notify 'Проверка утечек IPv6, UDP/WebRTC (STUN) и системного DNS...' 'Testing IPv6, UDP/WebRTC (STUN), and DNS leak paths...'
+    & $notify 'Проверка утечек IPv6, UDP/WebRTC (STUN) и DNS…' 'Testing IPv6, UDP/WebRTC (STUN) and DNS leaks…'
     $v6Trace = Invoke-AegisCloudflareTrace -RouteMode $chosenRoute -SysProxy $sysProxy -IPv6
     $ipv6Status = 'not_available'
     $ipv6Loc = ''
