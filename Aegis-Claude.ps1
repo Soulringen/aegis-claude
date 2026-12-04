@@ -33,6 +33,7 @@ param(
     [string]$Project = '',
     [switch]$DesktopShortcut,
     [switch]$BrowserShortcut,
+    [switch]$ReplaceStoreDesktop,
     [switch]$RepairTime,
     [switch]$Apply,
     [switch]$Force,
@@ -272,14 +273,14 @@ function Show-AegisLocalAudit {
     if ($desk.BlockedStore) {
         Write-AegisBadge -Status 'err' -Label 'Claude Desktop' -Detail (
             Select-Text `
-                'Версия из Microsoft Store запрещена (не изолирует системный часовой пояс Windows)' `
-                'Microsoft Store version blocked (cannot isolate your Windows OS timezone)'
+                'Опасная версия из Microsoft Store (раскрывает часовой пояс Windows)' `
+                'Unsafe Microsoft Store version (exposes your Windows OS timezone)'
         )
         Add-AegisAdvice -Severity 'err' `
-            -ProblemRu 'Установлена версия Claude Desktop из Microsoft Store (MSIX) — она раскрывает системный часовой пояс Windows' `
-            -ProblemEn 'The Microsoft Store (MSIX) version of Claude Desktop is installed — it exposes your Windows timezone' `
-            -ActionRu 'Удалите пакет Microsoft Store через пункт [2] и скачайте обычный установщик с https://claude.ai/download' `
-            -ActionEn 'Remove the Microsoft Store package via option [2] and download the standard installer from https://claude.ai/download'
+            -ProblemRu 'Установлена опасная версия Claude Desktop из Microsoft Store (MSIX) — она раскрывает системный часовой пояс Windows' `
+            -ProblemEn 'The unsafe Microsoft Store (MSIX) version of Claude Desktop is installed — it exposes your Windows timezone' `
+            -ActionRu 'Выберите пункт [2] — скрипт удалит версию Store, скачает обычную с сайта и установит её с защитой Aegis' `
+            -ActionEn 'Choose option [2] — the script will remove the Store package, download the standard version, and protect it'
     } elseif ($desk.Installed) {
         $launcherReady = (-not [string]::IsNullOrWhiteSpace($rt.DesktopLauncher))
         $kindText = Get-AegisInstallKindText $desk.Kind
@@ -288,8 +289,19 @@ function Show-AegisLocalAudit {
                 "Установлен ($kindText) · защищённый запуск: $(if ($launcherReady) { 'готов' } else { 'будет создан в [2]' })" `
                 "Installed ($kindText) · protected launch: $(if ($launcherReady) { 'ready' } else { 'created via [2]' })"
         )
+        $autoStart = Get-AegisClaudeAutostartStatus
+        if ($autoStart.Enabled) {
+            Write-AegisBadge -Status 'warn' -Label (Select-Text 'Автозагрузка Claude' 'Claude auto-start') -Detail (
+                Select-Text 'Включён автозапуск с Windows (риск старта раньше VPN) — отключится в [2]' 'Enabled at Windows sign-in (risk of launching before VPN) — disabled via [2]'
+            )
+            Add-AegisAdvice `
+                -ProblemRu 'Claude Desktop прописан в автозагрузку Windows и может запуститься раньше FlClash' `
+                -ProblemEn 'Claude Desktop is set to launch at Windows startup before your VPN is active' `
+                -ActionRu 'Выполните пункт [2] — утилита отключит незащищённый автозапуск с Windows' `
+                -ActionEn 'Run option [2] to disable unprotected Windows startup launch'
+        }
     } else {
-        Write-AegisBadge -Status 'muted' -Label 'Claude Desktop' -Detail (Select-Text 'Не установлен (ставьте только с claude.ai/download, не из Microsoft Store)' 'Not installed (install from claude.ai/download, not Microsoft Store)')
+        Write-AegisBadge -Status 'muted' -Label 'Claude Desktop' -Detail (Select-Text 'Не установлен (поддерживается только версия с claude.ai/download)' 'Not installed (only the claude.ai/download installer is supported)')
     }
 
     $nt = Get-AegisNetworkTimeStatus -ObservedCountry $ObservedCountry
@@ -513,14 +525,14 @@ function Invoke-ActionRepair {
     if ($deskInfo.BlockedStore) {
         Write-AegisBadge -Status 'err' -Label (Select-Text 'Защита Desktop' 'Desktop guard') -Detail (
             Select-Text `
-                'Версия из Microsoft Store запрещена (раскрывает часовой пояс Windows) — ярлык Desktop создан не будет' `
-                'Microsoft Store version is blocked (exposes Windows timezone) — no Desktop shortcut will be created'
+                'Обнаружена опасная версия из Microsoft Store — будет предложена замена на защищённую версию с сайта' `
+                'Unsafe Microsoft Store version detected — automatic replacement with the protected web version is available'
         )
     } elseif ($deskInfo.Installed) {
         Write-AegisBadge -Status 'active' -Label (Select-Text 'Защита Desktop' 'Desktop guard') -Detail (
             Select-Text `
-                "Защищённый запуск Claude Desktop (Kill-Switch + TZ=$($netRep.RecommendedTimezone) + блокировка WebRTC UDP)" `
-                "Protected Claude Desktop launch (Kill-Switch + TZ=$($netRep.RecommendedTimezone) + WebRTC UDP block)"
+                "Защищённый запуск Claude Desktop (Kill-Switch + TZ=$($netRep.RecommendedTimezone) + отключение автозапуска с ОС)" `
+                "Protected Claude Desktop launch (Kill-Switch + TZ=$($netRep.RecommendedTimezone) + disable OS auto-start)"
         )
     }
     if ($brInfo.Found) {
@@ -543,6 +555,7 @@ function Invoke-ActionRepair {
 
     $makeShortcut = [bool]$DesktopShortcut
     $makeBrowserShortcut = [bool]$BrowserShortcut
+    $doReplaceStore = [bool]$ReplaceStoreDesktop
     $fixNtp = [bool]$RepairTime
 
     if ($InteractiveMode -and -not $Apply) {
@@ -555,28 +568,37 @@ function Invoke-ActionRepair {
             return 0
         }
         if ($deskInfo.BlockedStore) {
-            $rmStore = Read-AegisConfirm `
-                -PromptRu 'Удалить небезопасную версию Claude из Microsoft Store сейчас (диалоги сохранятся)?' `
-                -PromptEn 'Uninstall the unsafe Microsoft Store version of Claude now (chats will be kept)?' `
-                -DefaultYes $true
-            if ($rmStore) {
-                $rmRes = Remove-AegisMsixClaudePackages
-                if ($rmRes.Ok) {
-                    Write-AegisBadge -Status 'ok' -Label 'Microsoft Store' -Detail (
-                        Select-Text 'Пакет удалён — скачайте обычную версию с https://claude.ai/download' 'Store package removed — download the standard version from https://claude.ai/download'
-                    )
-                    $deskInfo = Find-AegisClaudeDesktop
-                } else {
-                    Write-AegisBadge -Status 'err' -Label 'Microsoft Store' -Detail (
-                        Select-Text "Не удалось удалить автоматически ($($rmRes.Error)) — удалите через Параметры Windows → Приложения" "Could not uninstall automatically ($($rmRes.Error)) — remove via Windows Settings → Apps"
-                    )
+            Write-Host ''
+            Write-AegisNote (
+                Select-Text `
+                    'У вас установлена опасная версия Claude Desktop из Microsoft Store: она игнорирует подмену часового пояса и раскрывает системный пояс Windows.' `
+                    'You have the unsafe Microsoft Store version of Claude Desktop installed: it bypasses timezone isolation and exposes your Windows timezone.'
+            ) 'warn' 'warn'
+            if ($netRep.RouteVerified) {
+                $doReplaceStore = Read-AegisConfirm `
+                    -PromptRu 'Удалить версию Microsoft Store, автоматически скачать официальную версию с сайта и установить сразу с защитой Aegis (настройки MCP и чаты сохранятся)?' `
+                    -PromptEn 'Remove the Microsoft Store version, download the official web version, and install it with Aegis protection (MCP settings & chats kept)?' `
+                    -DefaultYes $true
+                if ($doReplaceStore) { $makeShortcut = $true }
+            } else {
+                $rmOnly = Read-AegisConfirm `
+                    -PromptRu 'Прокси сейчас недоступен для скачивания с сайта. Удалить опасный пакет Microsoft Store сейчас (затем включите FlClash и повторите [2])?' `
+                    -PromptEn 'Proxy is currently unreachable for downloading. Remove the unsafe Microsoft Store package now (then enable FlClash and re-run [2])?' `
+                    -DefaultYes $true
+                if ($rmOnly) {
+                    [void](Export-AegisMsixSafeData)
+                    $rmRes = Remove-AegisMsixClaudePackages
+                    if ($rmRes.Ok) {
+                        Write-AegisBadge -Status 'ok' -Label 'Microsoft Store' -Detail (Select-Text 'Опасный пакет удалён' 'Unsafe Store package removed')
+                        $deskInfo = Find-AegisClaudeDesktop
+                    }
                 }
             }
         }
-        if ($deskInfo.Installed -and -not $makeShortcut) {
+        if (-not $doReplaceStore -and $deskInfo.Installed -and -not $makeShortcut) {
             $makeShortcut = Read-AegisConfirm `
-                -PromptRu 'Создать ярлык «Claude (Aegis Protected)» на Рабочем столе?' `
-                -PromptEn 'Create a "Claude (Aegis Protected)" shortcut on the Desktop?' `
+                -PromptRu 'Создать защищённый ярлык «Claude (Aegis Protected)» на Рабочем столе (обычный незащищённый ярлык будет убран)?' `
+                -PromptEn 'Create the protected "Claude (Aegis Protected)" shortcut on the Desktop (replaces the plain shortcut)?' `
                 -DefaultYes $true
         }
         if ($brInfo.Found -and -not $makeBrowserShortcut) {
@@ -598,8 +620,21 @@ function Invoke-ActionRepair {
     }
 
     # Transactional execution
-    $session = New-AegisBackupSession -Reason 'runtime-guard'
     $sysPxNow = Get-AegisSystemProxy
+    if ($doReplaceStore -and $deskInfo.BlockedStore -and $netRep.RouteVerified) {
+        Write-AegisSection (Select-Text 'Замена версии Microsoft Store на защищённую версию с сайта' 'Replacing Microsoft Store Version with Protected Web Install')
+        $migRes = Invoke-AegisStoreToWebMigration -RouteMode $netRep.SelectedRoute -SysProxy $sysPxNow -OnStep $stepCb
+        if ($migRes.Ok) {
+            Write-AegisBadge -Status 'ok' -Label 'Claude Desktop' -Detail (
+                Select-Text "Версия с сайта установлена и очищена от незащищённого автостарта ($($migRes.ExePath))" "Standard web version installed & hardened ($($migRes.ExePath))"
+            )
+            $makeShortcut = $true
+        } else {
+            Write-AegisBadge -Status 'err' -Label 'Claude Desktop' -Detail $migRes.Error
+        }
+    }
+
+    $session = New-AegisBackupSession -Reason 'runtime-guard'
     $quickTrace = Invoke-AegisCloudflareTrace -RouteMode $netRep.SelectedRoute -SysProxy $sysPxNow
     if ($quickTrace.Ok) {
         [void](Get-AegisIPStability -RawIP $quickTrace.Ip -CountryCode $quickTrace.Loc -PersistObservation $true)
@@ -624,7 +659,11 @@ function Invoke-ActionRepair {
         Write-AegisBadge -Status 'ok' -Label (Select-Text 'PATH пользователя' 'User PATH') -Detail (Select-Text 'Обновлён (перезапустите открытые терминалы)' 'Updated (reopen existing terminals)')
     }
     if (-not [string]::IsNullOrWhiteSpace($rtResult.DesktopShortcut)) {
-        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Ярлык Desktop' 'Desktop shortcut') -Detail $rtResult.DesktopShortcut
+        $replacedNote = if ($rtResult.PlainShortcutRemoved) { Select-Text ' (незащищённый ярлык Claude убран)' ' (unprotected Claude shortcut removed)' } else { '' }
+        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Ярлык Desktop' 'Desktop shortcut') -Detail ($rtResult.DesktopShortcut + $replacedNote)
+    }
+    if ($rtResult.AutostartDisabled) {
+        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Автозапуск с ОС' 'OS auto-start') -Detail (Select-Text 'Отключён для Claude Desktop (защита от старта раньше VPN)' 'Disabled for Claude Desktop (prevents launching before VPN)')
     }
     if (-not [string]::IsNullOrWhiteSpace($rtResult.BrowserShortcut)) {
         Write-AegisBadge -Status 'ok' -Label (Select-Text 'Ярлык браузера' 'Browser shortcut') -Detail $rtResult.BrowserShortcut
@@ -745,37 +784,62 @@ function Invoke-ActionLaunchDesktop {
     if ($deskCheck.BlockedStore) {
         Write-AegisBadge -Status 'err' -Label 'Claude Desktop' -Detail (
             Select-Text `
-                'Запуск заблокирован: установлена версия из Microsoft Store (она не изолирует часовой пояс Windows)' `
-                'Launch blocked: the Microsoft Store version is installed (it cannot isolate your Windows timezone)'
+                'Обнаружена опасная версия из Microsoft Store (она не изолирует часовой пояс Windows)' `
+                'Unsafe Microsoft Store version detected (it cannot isolate your Windows timezone)'
         )
         Write-Host ''
         Write-AegisNote (
             Select-Text `
-                'В Windows приложения из Microsoft Store (MSIX) запускаются через системный активатор и всегда передают реальный часовой пояс ОС. Используйте обычный установщик с https://claude.ai/download либо работайте через пункт [4] «Claude Web (Aegis Browser)».' `
-                'On Windows, Microsoft Store (MSIX) apps activate via the OS broker and always expose the real system timezone. Install the standard version from https://claude.ai/download or use option [4] "Claude Web (Aegis Browser)".'
+                'В Windows приложения из Microsoft Store (MSIX) запускаются через системный активатор и всегда раскрывают реальный часовой пояс ОС.' `
+                'On Windows, Microsoft Store (MSIX) apps activate via the OS broker and always expose the real system timezone.'
         ) 'warn' 'warn'
         if (Test-InteractiveConsole -and -not $LaunchDesktop) {
-            $rmNow = Read-AegisConfirm `
-                -PromptRu 'Удалить версию Claude из Microsoft Store прямо сейчас?' `
-                -PromptEn 'Uninstall the Microsoft Store version of Claude right now?' `
+            $replaceNow = Read-AegisConfirm `
+                -PromptRu 'Удалить версию Microsoft Store, автоматически скачать официальную версию с сайта и установить сразу с защитой Aegis (настройки MCP и чаты сохранятся)?' `
+                -PromptEn 'Remove the Microsoft Store version, automatically download the official web version, and install it with Aegis protection (MCP settings & chats kept)?' `
                 -DefaultYes $true
-            if ($rmNow) {
-                $rmOut = Remove-AegisMsixClaudePackages
-                if ($rmOut.Ok) {
-                    Write-Host ''
-                    Write-AegisBadge -Status 'ok' -Label 'Microsoft Store' -Detail (
-                        Select-Text 'Пакет Microsoft Store удалён. Скачайте обычную версию с https://claude.ai/download и повторите [2].' 'Microsoft Store package removed. Download the standard version from https://claude.ai/download and re-run [2].'
+            if ($replaceNow) {
+                Write-Host ''
+                $stepCb = { param([string]$msg) Write-AegisStep $msg }
+                & $stepCb (Select-Text 'Проверка безопасности прокси и региона перед скачиванием…' 'Verifying proxy and region safety before download…')
+                # Check proxy via neutral Claude Web app name so MSIX check doesn't short-circuit preflight before removal
+                $pfBefore = Invoke-AegisLaunchPreflight -Mode 'cli' -App 'Claude Web'
+                if (-not $pfBefore.Allowed) {
+                    Write-AegisBadge -Status 'err' -Label 'Kill-Switch' -Detail (
+                        Select-Text 'Невозможно безопасно скачать установщик: прокси выключен или маршрут небезопасен' 'Cannot download installer safely: proxy is off or route is unsafe'
                     )
-                    $deskAfter = Find-AegisClaudeDesktop
-                    if (-not $deskAfter.Installed) { return 78 }
-                } else {
-                    Write-AegisBadge -Status 'err' -Label 'Microsoft Store' -Detail $rmOut.Error
+                    if (-not [string]::IsNullOrWhiteSpace($pfBefore.Message)) {
+                        foreach ($ln in ($pfBefore.Message -split "`r?`n")) {
+                            if (-not [string]::IsNullOrWhiteSpace($ln)) { Write-AegisLine ('  ' + $ln.Trim()) 'warn' }
+                        }
+                    }
                     return 78
                 }
+
+                $rtStat = Get-AegisRuntimeProfileStatus
+                $sysPx = Get-AegisSystemProxy
+                $routePol = if ($rtStat.NetworkPolicy -in @('system', 'direct')) { $rtStat.NetworkPolicy } elseif ($sysPx.Configured) { 'system' } else { 'direct' }
+                $migOut = Invoke-AegisStoreToWebMigration -RouteMode $routePol -SysProxy $sysPx -OnStep $stepCb
+                if (-not $migOut.Ok) {
+                    Write-AegisBadge -Status 'err' -Label 'Claude Desktop' -Detail $migOut.Error
+                    return 78
+                }
+                Write-AegisBadge -Status 'ok' -Label 'Claude Desktop' -Detail (
+                    Select-Text "Версия с сайта установлена и защищена ($($migOut.ExePath))" "Standard web version installed & protected ($($migOut.ExePath))"
+                )
+
+                # Ensure protected Desktop shortcut is created and plain shortcut removed
+                $netNow = Invoke-AegisNetworkCheck -PreferredRoute $Route -PersistObservation $true -OnStep $null
+                $sess = New-AegisBackupSession -Reason 'runtime-guard'
+                [void](Install-AegisRuntimeProfile -NetworkReport $netNow -BackupSession $sess -CreateDesktopShortcut $true -CreateBrowserShortcut $false)
+                [void](Complete-AegisBackupSession -Session $sess)
             } else {
                 return 78
             }
         } else {
+            Write-AegisNote (
+                Select-Text 'Запустите Aegis-Claude.bat → пункт [2], чтобы автоматически заменить версию Microsoft Store на защищённую версию с сайта.' 'Run Aegis-Claude.bat → option [2] to automatically replace the Microsoft Store version with the protected web version.'
+            ) 'info' 'info'
             return 78
         }
     }

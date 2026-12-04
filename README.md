@@ -33,7 +33,7 @@
 2. Дважды щёлкните **`Aegis-Claude.bat`** — откроется интерактивное меню (стрелки `↑/↓`, клавиши `1`–`6`, смена языка `RU/EN` — клавиша `L`).
    - *Если появилось окно SmartScreen («Система Windows защитила ваш компьютер»): нажмите **«Подробнее» → «Выполнить в любом случае»**.*
    - Для быстрого классического сброса только локальных ID без меню в папке оставлен **`Reset-ClaudeIdentity.bat`**.
-   - **Важно для Claude Desktop на Windows:** используйте только обычный установщик с **`https://claude.ai/download`**. Версия из **Microsoft Store (`MSIX`)** запускается через системный активатор Windows, не изолирует часовой пояс ОС и автоматически блокируется защитой Aegis (пункт `[2]` позволяет удалить пакет Store в одно нажатие).
+   - **Важно для Claude Desktop на Windows:** версия из **Microsoft Store (`MSIX`)** не изолирует часовой пояс ОС и блокируется утилитой. Если она уже установлена, пункты **`[2]`** и **`[3]`** автоматически предложат в одно нажатие перенести настройки MCP/сессии, удалить пакет Store, скачать официальную версию с цифровой подписью Anthropic и установить её сразу с защитой Aegis (без автозапуска с Windows и без незащищённого ярлыка).
 
 #### 🍎 macOS (Apple Silicon M1–M4 и Intel)
 Работает на штатных утилитах любой macOS (Bash 3.2 + встроенные JXA и Perl) — **устанавливать Xcode Command Line Tools или Python не требуется**.
@@ -103,7 +103,7 @@ Resetting local `machineID` and `ant-did` is not enough if your VPN leaks your h
 1. Click **[Download ZIP](https://github.com/Soulringen/aegis-claude/archive/refs/heads/main.zip)** and **extract** the folder.
 2. Double-click **`Aegis-Claude.bat`** to open the interactive TUI (`↑/↓` arrows, `1`–`6` hotkeys, press `L` to switch `RU/EN`).
    - **`Reset-ClaudeIdentity.bat`** is also included for standalone one-step ID resets.
-   - **Important for Claude Desktop on Windows:** install only the standard app from **`https://claude.ai/download`**. The **Microsoft Store (`MSIX`)** version activates via the Windows OS broker, bypasses process timezone isolation, and is blocked by Aegis (option `[2]` offers 1-key removal of the Store package).
+   - **Important for Claude Desktop on Windows:** the **Microsoft Store (`MSIX`)** version bypasses process timezone isolation and is blocked by Aegis. If already installed, options **`[2]`** and **`[3]`** offer 1-key automatic migration: preserving MCP settings & sessions, removing the Store package, downloading the official Anthropic-signed installer, and installing it pre-hardened (Windows startup auto-launch disabled and plain shortcut replaced by `Claude (Aegis Protected)`).
 
 #### 🍎 macOS (Apple Silicon & Intel)
 Runs out-of-the-box on stock macOS (Bash 3.2 + built-in JXA & Perl) — **never triggers the Xcode Command Line Tools install popup**.

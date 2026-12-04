@@ -458,6 +458,9 @@ function Restore-AegisBackup {
         } elseif ($stName -eq 'network-time-transition-v1') {
             Restore-AegisNetworkTimeState -StateData $stParsed.Data
             [void]$restoredStates.Add($stName)
+        } elseif ($stName -eq 'windows-claude-autostart-v1') {
+            Restore-AegisClaudeAutostartState -StateData $stParsed.Data
+            [void]$restoredStates.Add($stName)
         }
     }
 

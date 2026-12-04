@@ -86,6 +86,264 @@ function Get-AegisMsixClaudePackages {
     }
 }
 
+function Stop-AegisClaudeDesktopProcesses {
+    try {
+        $cim = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue)
+        foreach ($pr in $cim) {
+            if ($pr.ProcessId -eq $PID) { continue }
+            $nm = [string]$pr.Name
+            $ex = [string]$pr.ExecutablePath
+            if ($nm -match '^cowork' -or $ex -like '*\AnthropicClaude\*' -or $ex -like '*\WindowsApps\Claude*' -or ($nm -match '^Claude\.exe$')) {
+                Stop-Process -Id $pr.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {
+        Get-Process -Name 'Claude', 'claude' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 600
+}
+
+function Export-AegisMsixSafeData {
+    param(
+        [string]$PackagesRoot = '',
+        [string]$RoamingClaudeDir = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($PackagesRoot)) { $PackagesRoot = Join-Path $env:LOCALAPPDATA 'Packages' }
+    if ([string]::IsNullOrWhiteSpace($RoamingClaudeDir)) { $RoamingClaudeDir = Join-Path $env:APPDATA 'Claude' }
+
+    $migratedConfig = $false
+    $migratedSessions = 0
+    if (-not (Test-Path -LiteralPath $PackagesRoot -PathType Container)) {
+        return [PSCustomObject]@{ MigratedConfig = $false; MigratedSessions = 0 }
+    }
+
+    $uuidRe = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+    $pkgDirs = @(Get-ChildItem -LiteralPath $PackagesRoot -Force -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'Claude*' -or $_.Name -like 'Anthropic*' })
+    foreach ($pd in $pkgDirs) {
+        if (Test-AegisReparsePoint -Path $pd.FullName) { continue }
+        $srcRoaming = Join-Path $pd.FullName 'LocalCache\Roaming\Claude'
+        if (-not (Test-Path -LiteralPath $srcRoaming -PathType Container) -or (Test-AegisReparsePoint -Path $srcRoaming)) { continue }
+
+        # 1. Migrate sanitized claude_desktop_config.json (preserving mcpServers, stripping old account/device UUIDs)
+        $srcCfgPath = Join-Path $srcRoaming 'claude_desktop_config.json'
+        $parsedSrc = Read-AegisSafeJson -Path $srcCfgPath
+        if ($parsedSrc.Ok -and $parsedSrc.Exists -and $null -ne $parsedSrc.Data -and -not ($parsedSrc.Data -is [System.Collections.IDictionary])) {
+            try {
+                $cfgObj = $parsedSrc.Data
+                $prefs = Get-AegisProp $cfgObj 'preferences' $null
+                if ($null -ne $prefs -and $null -ne $prefs.PSObject) {
+                    foreach ($pn in @($prefs.PSObject.Properties.Name)) {
+                        if ($pn -eq 'remoteToolsDeviceName' -or $pn -like '*ByAccount' -or $pn -match $uuidRe) {
+                            $prefs.PSObject.Properties.Remove($pn)
+                        }
+                    }
+                    $ep = Get-AegisProp $prefs 'epitaxyPrefs' $null
+                    if ($null -ne $ep -and $null -ne $ep.PSObject) {
+                        foreach ($en in @($ep.PSObject.Properties.Name)) {
+                            if ($en -match $uuidRe -or $en -in @('dframe-code-sections', 'epitaxy-serene-whistle-decided', 'epitaxy-split-suggestion')) {
+                                $ep.PSObject.Properties.Remove($en)
+                            }
+                        }
+                    }
+                }
+
+                if (-not (Test-Path -LiteralPath $RoamingClaudeDir -PathType Container)) {
+                    New-Item -ItemType Directory -Path $RoamingClaudeDir -Force | Out-Null
+                }
+                $dstCfgPath = Join-Path $RoamingClaudeDir 'claude_desktop_config.json'
+                if (-not (Test-Path -LiteralPath $dstCfgPath -PathType Leaf)) {
+                    Write-AegisTextAtomic -Path $dstCfgPath -Content (($cfgObj | ConvertTo-Json -Depth 30) + "`r`n")
+                    $migratedConfig = $true
+                } else {
+                    $srcMcp = Get-AegisProp $cfgObj 'mcpServers' $null
+                    $parsedDst = Read-AegisSafeJson -Path $dstCfgPath
+                    if ($null -ne $srcMcp -and $null -ne $srcMcp.PSObject -and $parsedDst.Ok -and $null -ne $parsedDst.Data -and -not ($parsedDst.Data -is [System.Collections.IDictionary])) {
+                        $dstObj = $parsedDst.Data
+                        $dstMcp = Get-AegisProp $dstObj 'mcpServers' $null
+                        if ($null -eq $dstMcp) {
+                            $dstObj | Add-Member -NotePropertyName 'mcpServers' -NotePropertyValue $srcMcp -Force
+                            Write-AegisTextAtomic -Path $dstCfgPath -Content (($dstObj | ConvertTo-Json -Depth 30) + "`r`n")
+                            $migratedConfig = $true
+                        } else {
+                            $addedAny = $false
+                            foreach ($mcpProp in @($srcMcp.PSObject.Properties)) {
+                                if ($null -eq $dstMcp.PSObject.Properties[$mcpProp.Name]) {
+                                    $dstMcp | Add-Member -NotePropertyName $mcpProp.Name -NotePropertyValue $mcpProp.Value -Force
+                                    $addedAny = $true
+                                }
+                            }
+                            if ($addedAny) {
+                                Write-AegisTextAtomic -Path $dstCfgPath -Content (($dstObj | ConvertTo-Json -Depth 30) + "`r`n")
+                                $migratedConfig = $true
+                            }
+                        }
+                    }
+                }
+            } catch {}
+        }
+
+        # 2. Migrate local session folders (never copy ant-did, Cookies, Local Storage, or config.json)
+        foreach ($sessName in @('claude-code-sessions', 'local-agent-mode-sessions')) {
+            $srcSess = Join-Path $srcRoaming $sessName
+            if (-not (Test-Path -LiteralPath $srcSess -PathType Container) -or (Test-AegisReparsePoint -Path $srcSess)) { continue }
+            $dstSess = Join-Path $RoamingClaudeDir $sessName
+            if (-not (Test-Path -LiteralPath $dstSess -PathType Container)) {
+                New-Item -ItemType Directory -Path $dstSess -Force | Out-Null
+            }
+            try {
+                foreach ($child in @(Get-ChildItem -LiteralPath $srcSess -Force -ErrorAction SilentlyContinue)) {
+                    if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+                    $destTarget = Join-Path $dstSess $child.Name
+                    if (-not (Test-Path -LiteralPath $destTarget)) {
+                        Copy-Item -LiteralPath $child.FullName -Destination $destTarget -Recurse -Force -ErrorAction SilentlyContinue
+                        $migratedSessions++
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    return [PSCustomObject]@{
+        MigratedConfig   = $migratedConfig
+        MigratedSessions = $migratedSessions
+    }
+}
+
+function Get-AegisClaudeAutostartStatus {
+    param(
+        [string]$RegistrySubKey = 'Software\Microsoft\Windows\CurrentVersion\Run',
+        [string]$StartupFolder = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($StartupFolder)) {
+        try { $StartupFolder = [Environment]::GetFolderPath('Startup') } catch { $StartupFolder = '' }
+    }
+    $regEntries = New-Object System.Collections.Generic.List[object]
+    try {
+        $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($RegistrySubKey, $false)
+        if ($null -ne $rk) {
+            try {
+                foreach ($vn in @($rk.GetValueNames())) {
+                    $val = [string]$rk.GetValue($vn, '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                    if ($vn -match '^(?i)(Claude|AnthropicClaude|electron\.app\.Claude)$' -or $val -match '(?i)\\AnthropicClaude\\.*(claude|Update)\.exe') {
+                        $vk = 'String'
+                        try { $vk = $rk.GetValueKind($vn).ToString() } catch {}
+                        [void]$regEntries.Add([ordered]@{ name = $vn; value = $val; kind = $vk })
+                    }
+                }
+            } finally {
+                $rk.Dispose()
+            }
+        }
+    } catch {}
+
+    $startupShortcut = ''
+    if (-not [string]::IsNullOrWhiteSpace($StartupFolder) -and (Test-Path -LiteralPath $StartupFolder -PathType Container)) {
+        $candLnk = Join-Path $StartupFolder 'Claude.lnk'
+        if (Test-Path -LiteralPath $candLnk -PathType Leaf) {
+            try {
+                $wsh = New-Object -ComObject WScript.Shell
+                $sc = $wsh.CreateShortcut($candLnk)
+                if ([string]$sc.TargetPath -match '(?i)\\AnthropicClaude\\') {
+                    $startupShortcut = $candLnk
+                }
+            } catch {}
+        }
+    }
+
+    return [PSCustomObject]@{
+        Enabled         = ($regEntries.Count -gt 0 -or -not [string]::IsNullOrWhiteSpace($startupShortcut))
+        RegistryEntries = @($regEntries.ToArray())
+        StartupShortcut = $startupShortcut
+    }
+}
+
+function Disable-AegisClaudeWindowsAutostart {
+    param(
+        $BackupSession = $null,
+        [string]$RegistrySubKey = 'Software\Microsoft\Windows\CurrentVersion\Run',
+        [string]$StartupFolder = ''
+    )
+    $st = Get-AegisClaudeAutostartStatus -RegistrySubKey $RegistrySubKey -StartupFolder $StartupFolder
+    if (-not $st.Enabled) { return $false }
+
+    if ($null -ne $BackupSession -and $st.RegistryEntries.Count -gt 0) {
+        [void](Save-AegisStateSnapshot -Session $BackupSession -Name 'windows-claude-autostart-v1' -Payload @{
+            subkey  = $RegistrySubKey
+            entries = @($st.RegistryEntries)
+        })
+    }
+
+    if ($st.RegistryEntries.Count -gt 0) {
+        try {
+            $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($RegistrySubKey, $true)
+            if ($null -ne $rk) {
+                try {
+                    foreach ($e in $st.RegistryEntries) {
+                        $rk.DeleteValue([string]$e['name'], $false)
+                    }
+                } finally {
+                    $rk.Dispose()
+                }
+            }
+        } catch {}
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($st.StartupShortcut) -and (Test-Path -LiteralPath $st.StartupShortcut -PathType Leaf)) {
+        Remove-Item -LiteralPath $st.StartupShortcut -Force -ErrorAction SilentlyContinue
+    }
+    return $true
+}
+
+function Restore-AegisClaudeAutostartState {
+    param($StateData)
+    $subKey = [string](Get-AegisProp $StateData 'subkey' 'Software\Microsoft\Windows\CurrentVersion\Run')
+    $entries = @(Get-AegisProp $StateData 'entries' @())
+    if ($entries.Count -eq 0) { return }
+    try {
+        $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey, $true)
+        if ($null -eq $rk) {
+            $rk = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($subKey)
+        }
+        try {
+            foreach ($e in $entries) {
+                $nm = [string](Get-AegisProp $e 'name' '')
+                $vl = [string](Get-AegisProp $e 'value' '')
+                $kd = [string](Get-AegisProp $e 'kind' 'String')
+                if ([string]::IsNullOrWhiteSpace($nm)) { continue }
+                $vk = if ($kd -eq 'ExpandString') { [Microsoft.Win32.RegistryValueKind]::ExpandString } else { [Microsoft.Win32.RegistryValueKind]::String }
+                $rk.SetValue($nm, $vl, $vk)
+            }
+        } finally {
+            $rk.Dispose()
+        }
+    } catch {}
+}
+
+function Remove-AegisUnprotectedDesktopShortcuts {
+    param([string]$DesktopFolder = '')
+    if ([string]::IsNullOrWhiteSpace($DesktopFolder)) {
+        try { $DesktopFolder = [Environment]::GetFolderPath('Desktop') } catch { $DesktopFolder = '' }
+    }
+    if ([string]::IsNullOrWhiteSpace($DesktopFolder) -or -not (Test-Path -LiteralPath $DesktopFolder -PathType Container)) {
+        return $false
+    }
+    $removed = $false
+    foreach ($lnkName in @('Claude.lnk', 'Anthropic Claude.lnk')) {
+        $cand = Join-Path $DesktopFolder $lnkName
+        if (-not (Test-Path -LiteralPath $cand -PathType Leaf) -or (Test-AegisReparsePoint -Path $cand)) { continue }
+        try {
+            $wsh = New-Object -ComObject WScript.Shell
+            $sc = $wsh.CreateShortcut($cand)
+            $tp = [string]$sc.TargetPath
+            if ($tp -match '(?i)\\AnthropicClaude\\.*(claude|Update)\.exe') {
+                Remove-Item -LiteralPath $cand -Force -ErrorAction SilentlyContinue
+                if (-not (Test-Path -LiteralPath $cand)) { $removed = $true }
+            }
+        } catch {}
+    }
+    return $removed
+}
+
 function Remove-AegisMsixClaudePackages {
     $pkgs = @(Get-AegisMsixClaudePackages)
     if ($pkgs.Count -eq 0) {
@@ -93,7 +351,7 @@ function Remove-AegisMsixClaudePackages {
     }
     $removed = 0
     try {
-        Get-Process -Name 'Claude', 'claude' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Stop-AegisClaudeDesktopProcesses
         foreach ($pk in $pkgs) {
             Remove-AppxPackage -Package $pk.PackageFullName -ErrorAction Stop
             $removed++
@@ -102,6 +360,151 @@ function Remove-AegisMsixClaudePackages {
         return [PSCustomObject]@{ Ok = ($left.Count -eq 0); Removed = $removed; Error = '' }
     } catch {
         return [PSCustomObject]@{ Ok = $false; Removed = $removed; Error = $_.Exception.Message }
+    }
+}
+
+function Install-AegisStandardClaudeDesktop {
+    param(
+        [ValidateSet('system', 'direct')]
+        [string]$RouteMode = 'direct',
+        $SysProxy = $null,
+        [scriptblock]$OnStep = $null,
+        [string]$MockInstallerPath = ''
+    )
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { 'arm64' } else { 'x64' }
+    $downloadUrl = "https://api.anthropic.com/api/desktop/win32/$arch/exe/latest/redirect"
+    $tmpDir = Join-Path $env:TEMP ("aegis-claude-installer-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+    try {
+        $setupExe = if (-not [string]::IsNullOrWhiteSpace($MockInstallerPath)) {
+            $MockInstallerPath
+        } else {
+            Join-Path $tmpDir "Claude-Setup-$arch.exe"
+        }
+
+        if ([string]::IsNullOrWhiteSpace($MockInstallerPath)) {
+            if ($null -ne $OnStep) {
+                & $OnStep (Select-Text 'Скачивание официального установщика Claude Desktop через прокси (~130 МБ, подождите 20–60 с)…' 'Downloading the official Claude Desktop installer via proxy (~130 MB, please wait 20–60 s)…')
+            }
+            $curlArgs = @(
+                '-q', '--silent', '--show-error', '--fail', '--location', '--max-redirs', '5',
+                '--proto', '=https', '--tlsv1.2', '--ssl-revoke-best-effort',
+                '--connect-timeout', '15', '--max-time', '300',
+                '--user-agent', 'AegisClaude/2.0',
+                '--output', $setupExe,
+                '--url', $downloadUrl
+            )
+            $dl = Invoke-AegisCurl -Arguments $curlArgs -RouteMode $RouteMode -SysProxy $SysProxy -TimeoutMs 315000
+            if (-not $dl.Ok -or -not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
+                $errDetail = if (-not [string]::IsNullOrWhiteSpace($dl.Error)) { $dl.Error } else { "curl_exit_$($dl.ExitCode)" }
+                return [PSCustomObject]@{ Ok = $false; Error = (Select-Text "Не удалось скачать установщик ($errDetail)" "Download failed ($errDetail)"); ExePath = '' }
+            }
+            $fi = Get-Item -LiteralPath $setupExe -Force
+            if ($fi.Length -lt 15728640 -or $fi.Length -gt 629145600) {
+                return [PSCustomObject]@{ Ok = $false; Error = (Select-Text "Некорректный размер скачанного файла ($($fi.Length) байт)" "Unexpected installer file size ($($fi.Length) bytes)"); ExePath = '' }
+            }
+        }
+
+        if ($null -ne $OnStep) {
+            & $OnStep (Select-Text 'Проверка цифровой подписи Anthropic, PBC…' 'Verifying Anthropic, PBC digital signature…')
+        }
+        $sig = Get-AuthenticodeSignature -LiteralPath $setupExe -ErrorAction Stop
+        $subj = if ($null -ne $sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }
+        if ($sig.Status -ne 'Valid' -or $subj -notmatch '(?i)Anthropic') {
+            return [PSCustomObject]@{
+                Ok      = $false
+                Error   = (Select-Text "Цифровая подпись установщика не прошла проверку ($($sig.Status))" "Installer digital signature check failed ($($sig.Status))")
+                ExePath = ''
+            }
+        }
+
+        if ($null -ne $OnStep) {
+            & $OnStep (Select-Text 'Тихая установка Claude Desktop без незащищённого первого запуска…' 'Installing Claude Desktop silently without an unprotected first-run launch…')
+        }
+        $instProc = Start-Process -FilePath $setupExe -ArgumentList @('-s') -WindowStyle Hidden -PassThru -ErrorAction Stop
+        if (-not $instProc.WaitForExit(180000)) {
+            try { $instProc.Kill() } catch {}
+            return [PSCustomObject]@{ Ok = $false; Error = (Select-Text 'Превышено время ожидания установщика (180 с)' 'Installer timed out (180 s)'); ExePath = '' }
+        }
+        if ($instProc.ExitCode -ne 0) {
+            return [PSCustomObject]@{ Ok = $false; Error = (Select-Text "Установщик завершился с кодом $($instProc.ExitCode)" "Installer exited with code $($instProc.ExitCode)"); ExePath = '' }
+        }
+
+        # Guarantee zero unprotected post-install window, strip fresh first-run IDs, disable Windows Run autostart & plain shortcut
+        Stop-AegisClaudeDesktopProcesses
+        $roamingClaude = Join-Path $env:APPDATA 'Claude'
+        foreach ($freshId in @('ant-did', 'ant-device-registry.json', 'config.json', 'config.json.journal', 'Network')) {
+            $fp = Join-Path $roamingClaude $freshId
+            if (Test-Path -LiteralPath $fp) {
+                Remove-Item -LiteralPath $fp -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        [void](Disable-AegisClaudeWindowsAutostart)
+        [void](Remove-AegisUnprotectedDesktopShortcuts)
+
+        $installedDesk = Find-AegisClaudeDesktop
+        if (-not $installedDesk.Installed) {
+            return [PSCustomObject]@{ Ok = $false; Error = (Select-Text 'Установка завершилась, но исполняемый файл в %LOCALAPPDATA%\AnthropicClaude не найден' 'Installation finished, but %LOCALAPPDATA%\AnthropicClaude\claude.exe was not found'); ExePath = '' }
+        }
+        return [PSCustomObject]@{ Ok = $true; Error = ''; ExePath = $installedDesk.ExePath }
+    } catch {
+        return [PSCustomObject]@{ Ok = $false; Error = $_.Exception.Message; ExePath = '' }
+    } finally {
+        Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-AegisStoreToWebMigration {
+    param(
+        [ValidateSet('system', 'direct')]
+        [string]$RouteMode = 'direct',
+        $SysProxy = $null,
+        [scriptblock]$OnStep = $null
+    )
+    if ($null -ne $OnStep) {
+        & $OnStep (Select-Text 'Перенос настроек MCP и локальных сессий из контейнера Microsoft Store…' 'Migrating MCP settings and local sessions from the Microsoft Store container…')
+    }
+    $mig = Export-AegisMsixSafeData
+
+    if ($null -ne $OnStep) {
+        & $OnStep (Select-Text 'Остановка фоновых процессов и удаление пакета Microsoft Store…' 'Stopping background processes and removing the Microsoft Store package…')
+    }
+    $rm = Remove-AegisMsixClaudePackages
+    if (-not $rm.Ok) {
+        return [PSCustomObject]@{
+            Ok               = $false
+            Stage            = 'uninstall_msix'
+            Error            = $rm.Error
+            MigratedConfig   = $mig.MigratedConfig
+            MigratedSessions = $mig.MigratedSessions
+            ExePath          = ''
+        }
+    }
+
+    # If the standard Squirrel version was already present alongside the Store package, just harden it!
+    $existingSquirrel = Find-AegisClaudeDesktop
+    if ($existingSquirrel.Installed) {
+        Stop-AegisClaudeDesktopProcesses
+        [void](Disable-AegisClaudeWindowsAutostart)
+        [void](Remove-AegisUnprotectedDesktopShortcuts)
+        return [PSCustomObject]@{
+            Ok               = $true
+            Stage            = 'reused_squirrel'
+            Error            = ''
+            MigratedConfig   = $mig.MigratedConfig
+            MigratedSessions = $mig.MigratedSessions
+            ExePath          = $existingSquirrel.ExePath
+        }
+    }
+
+    $inst = Install-AegisStandardClaudeDesktop -RouteMode $RouteMode -SysProxy $SysProxy -OnStep $OnStep
+    return [PSCustomObject]@{
+        Ok               = $inst.Ok
+        Stage            = 'installed_web'
+        Error            = $inst.Error
+        MigratedConfig   = $mig.MigratedConfig
+        MigratedSessions = $mig.MigratedSessions
+        ExePath          = $inst.ExePath
     }
 }
 
@@ -613,6 +1016,8 @@ function Install-AegisRuntimeProfile {
     $desktopInfo = Find-AegisClaudeDesktop
     $desktopLauncherPath = ''
     $shortcutCreated = ''
+    $autostartDisabled = $false
+    $plainShortcutRemoved = $false
     if ($desktopInfo.BlockedStore) {
         $staleVbs = Join-Path $runtimeDir 'Launch-ClaudeDesktop.vbs'
         if (Test-Path -LiteralPath $staleVbs -PathType Leaf) {
@@ -625,6 +1030,9 @@ function Install-AegisRuntimeProfile {
             Remove-Item -LiteralPath $staleLnk -Force -ErrorAction SilentlyContinue
         }
     } elseif ($desktopInfo.Installed) {
+        # Always disable unprotected Windows boot auto-start so Claude never launches before VPN/FlClash!
+        $autostartDisabled = Disable-AegisClaudeWindowsAutostart -BackupSession $BackupSession
+
         $desktopLauncherPath = Join-Path $runtimeDir 'Launch-ClaudeDesktop.vbs'
         if ($null -ne $BackupSession) {
             [void](Backup-AegisFile -Session $BackupSession -Path $desktopLauncherPath)
@@ -644,9 +1052,10 @@ function Install-AegisRuntimeProfile {
                 if (-not [string]::IsNullOrWhiteSpace($desktopInfo.ExePath) -and (Test-Path -LiteralPath $desktopInfo.ExePath)) {
                     $sc.IconLocation = "$($desktopInfo.ExePath),0"
                 }
-                $sc.Description = 'Launch Claude Desktop with Aegis timezone, locale, and WebRTC UDP leak protection'
+                $sc.Description = 'Launch Claude Desktop with Aegis Kill-Switch, timezone/locale isolation, and WebRTC UDP guard'
                 $sc.Save()
                 $shortcutCreated = $lnkPath
+                $plainShortcutRemoved = Remove-AegisUnprotectedDesktopShortcuts -DesktopFolder $desktopFolder
             } catch {
             }
         }
@@ -725,10 +1134,12 @@ function Install-AegisRuntimeProfile {
         NetworkPolicy    = $policy
         TargetsWritten   = @($writtenTargets.ToArray())
         PathUpdated      = $pathChanged
-        DesktopInstalled = $desktopInfo.Installed
-        DesktopLauncher  = $desktopLauncherPath
-        DesktopShortcut  = $shortcutCreated
-        BrowserFound     = $browserInfo.Found
+        DesktopInstalled     = $desktopInfo.Installed
+        DesktopLauncher      = $desktopLauncherPath
+        DesktopShortcut      = $shortcutCreated
+        AutostartDisabled    = $autostartDisabled
+        PlainShortcutRemoved = $plainShortcutRemoved
+        BrowserFound         = $browserInfo.Found
         BrowserName      = $browserInfo.Name
         BrowserLauncher  = $browserLauncherPath
         BrowserShortcut  = $browserShortcutCreated
