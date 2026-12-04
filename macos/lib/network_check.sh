@@ -581,7 +581,17 @@ run_full_network_check() {
     else
       NET_TZ="$(country_fallback_tz "$eg_loc")"
     fi
-    NET_LOCALE="$(country_to_locale "$eg_loc")"
+    case "$eg_loc" in
+      RU|BY|CN|IR|KP|SY|CU) NET_TZ="UTC"; NET_LOCALE="en_US.UTF-8" ;;
+      *)
+        case "$NET_TZ" in
+          Europe/Moscow|Europe/Minsk|Europe/Kaliningrad|Europe/Samara|Europe/Volgograd|Asia/Yekaterinburg|Asia/Omsk|Asia/Novosibirsk|Asia/Krasnoyarsk|Asia/Irkutsk|Asia/Yakutsk|Asia/Vladivostok|Asia/Shanghai|Asia/Urumqi|Asia/Tehran|Asia/Pyongyang)
+            NET_TZ="UTC"
+            ;;
+        esac
+        NET_LOCALE="$(country_to_locale "$eg_loc")"
+        ;;
+    esac
   fi
 
   # IPv6 leak check

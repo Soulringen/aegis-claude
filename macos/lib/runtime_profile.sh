@@ -103,23 +103,357 @@ count_running_claude_procs() {
   fi
 }
 
+generate_posix_preflight_script() {
+  # Standalone zero-dependency POSIX /bin/sh pre-flight Kill-Switch saved to ~/.aegis-claude/runtime/preflight.sh
+  cat <<'AEGIS_PREFLIGHT_EOF'
+#!/bin/sh
+# aegis-preflight-guard-v1
+set -u
+
+MODE="${1:-cli}"
+APP_NAME="${2:-Claude}"
+
+HOME_DIR="${HOME:-}"
+HOME_DIR="${HOME_DIR%/}"
+AEGIS_HOME="${AEGIS_CLAUDE_HOME:-$HOME_DIR/.aegis-claude}"
+AEGIS_HOME="${AEGIS_HOME%/}"
+PROF_FILE="$AEGIS_HOME/runtime/profile.json"
+UI_FILE="$AEGIS_HOME/state/ui.json"
+
+json_str() {
+  local f="$1" k="$2"
+  [ -f "$f" ] && [ ! -L "$f" ] || { printf ''; return 0; }
+  sed -n "s/.*\"$k\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$f" 2>/dev/null | head -n 1
+}
+
+json_bool() {
+  local f="$1" k="$2"
+  [ -f "$f" ] && [ ! -L "$f" ] || { printf ''; return 0; }
+  sed -n "s/.*\"$k\"[[:space:]]*:[[:space:]]*\([a-z]*\).*/\1/p" "$f" 2>/dev/null | head -n 1
+}
+
+UI_LANG="$(json_str "$UI_FILE" "lang" | tr '[:upper:]' '[:lower:]')"
+case "$UI_LANG" in
+  ru|en) ;;
+  *)
+    case "${LANG:-}" in
+      ru*|uk*|be*|kk*) UI_LANG="ru" ;;
+      *)
+        if [ -x /usr/bin/defaults ]; then
+          al="$(/usr/bin/defaults read -g AppleLanguages 2>/dev/null | head -n 3 | tr '[:upper:]' '[:lower:]')"
+          case "$al" in
+            *ru*|*uk*|*be*|*kk*) UI_LANG="ru" ;;
+            *) UI_LANG="en" ;;
+          esac
+        else
+          UI_LANG="en"
+        fi
+        ;;
+    esac
+    ;;
+esac
+
+tr_pf() {
+  if [ "$UI_LANG" = "ru" ]; then printf '%s' "$1"; else printf '%s' "$2"; fi
+}
+
+is_blocked_cc() {
+  case "$1" in
+    RU|BY|CN|IR|KP|SY|CU) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+claude_app_running() {
+  if [ -x /bin/ps ]; then
+    /bin/ps -axo comm= 2>/dev/null | grep -Eq '(^|/)Claude$' && return 0
+  fi
+  return 1
+}
+
+block_and_exit() {
+  local reason_ru="$1" reason_en="$2" fix_ru="$3" fix_en="$4"
+  local reason fix tray_warn=""
+  reason="$(tr_pf "$reason_ru" "$reason_en")"
+  fix="$(tr_pf "$fix_ru" "$fix_en")"
+  if claude_app_running; then
+    tray_warn="$(tr_pf \
+      "Внимание: приложение Claude.app сейчас запущено в фоне — сразу закройте его (Cmd+Q)!" \
+      "Warning: Claude.app is currently running in the background — quit it (Cmd+Q) immediately!")"
+  fi
+
+  local hdr lbl_why lbl_fix
+  hdr="$(tr_pf "[ОШИБКА] Запуск $APP_NAME остановлен защитой Aegis (Kill-Switch)" "[ERROR] $APP_NAME launch blocked by Aegis Kill-Switch")"
+  lbl_why="$(tr_pf "         Причина:     " "        Reason:      ")"
+  lbl_fix="$(tr_pf "         Что сделать: " "        How to fix:  ")"
+  printf '\n%s\n%s%s\n%s%s\n' "$hdr" "$lbl_why" "$reason" "$lbl_fix" "$fix" >&2
+  [ -n "$tray_warn" ] && printf '         %s\n' "$tray_warn" >&2
+  printf '\n' >&2
+
+  if [ "$MODE" = "gui" ] && [ -x /usr/bin/osascript ]; then
+    local osa_title osa_msg
+    osa_title="$(tr_pf "Aegis Claude — Запуск $APP_NAME заблокирован" "Aegis Claude — $APP_NAME Launch Blocked")"
+    osa_msg="$reason
+
+$(tr_pf "Что сделать:" "Action:") $fix"
+    [ -n "$tray_warn" ] && osa_msg="$osa_msg
+
+$tray_warn"
+    AEGIS_OSA_TITLE="$osa_title" AEGIS_OSA_MSG="$osa_msg" \
+      /usr/bin/osascript -e 'display alert (system attribute "AEGIS_OSA_TITLE") message (system attribute "AEGIS_OSA_MSG") as critical' >/dev/null 2>&1 || true
+  fi
+  exit 78
+}
+
+# Detect live macOS system proxy (scutil --proxy + environment fallback)
+LIVE_PX_CFG=0
+LIVE_HTTP=""
+LIVE_HTTPS=""
+
+fmt_hp() {
+  local sch="$1" h="$2" p="$3"
+  case "$h" in ''|*[[:space:]/@]*) printf ''; return ;; esac
+  case "$p" in ''|*[!0-9]*) printf ''; return ;; esac
+  if [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then printf ''; return; fi
+  case "$h" in
+    *:*) printf '%s://[%s]:%s' "$sch" "$h" "$p" ;;
+    *)   printf '%s://%s:%s' "$sch" "$h" "$p" ;;
+  esac
+}
+
+if [ -x /usr/sbin/scutil ]; then
+  sc="$(/usr/sbin/scutil --proxy 2>/dev/null || true)"
+  http_en="$(printf '%s\n' "$sc" | awk -F':' '/HTTPEnable/{gsub(/^[ \t]+|[ \t]+$/,"",$2); print $2; exit}')"
+  http_h="$(printf '%s\n' "$sc" | awk -F':' '/HTTPProxy /{gsub(/^[ \t]+|[ \t]+$/,"",$2); print $2; exit}')"
+  http_p="$(printf '%s\n' "$sc" | awk -F':' '/HTTPPort /{gsub(/^[ \t]+|[ \t]+$/,"",$2); print $2; exit}')"
+  https_en="$(printf '%s\n' "$sc" | awk -F':' '/HTTPSEnable/{gsub(/^[ \t]+|[ \t]+$/,"",$2); print $2; exit}')"
+  https_h="$(printf '%s\n' "$sc" | awk -F':' '/HTTPSProxy /{gsub(/^[ \t]+|[ \t]+$/,"",$2); print $2; exit}')"
+  https_p="$(printf '%s\n' "$sc" | awk -F':' '/HTTPSPort /{gsub(/^[ \t]+|[ \t]+$/,"",$2); print $2; exit}')"
+  socks_en="$(printf '%s\n' "$sc" | awk -F':' '/SOCKSEnable/{gsub(/^[ \t]+|[ \t]+$/,"",$2); print $2; exit}')"
+  socks_h="$(printf '%s\n' "$sc" | awk -F':' '/SOCKSProxy /{gsub(/^[ \t]+|[ \t]+$/,"",$2); print $2; exit}')"
+  socks_p="$(printf '%s\n' "$sc" | awk -F':' '/SOCKSPort /{gsub(/^[ \t]+|[ \t]+$/,"",$2); print $2; exit}')"
+  [ "$http_en" = "1" ] && LIVE_HTTP="$(fmt_hp "http" "$http_h" "$http_p")"
+  [ "$https_en" = "1" ] && LIVE_HTTPS="$(fmt_hp "http" "$https_h" "$https_p")"
+  if [ -z "$LIVE_HTTPS" ] && [ -n "$LIVE_HTTP" ]; then LIVE_HTTPS="$LIVE_HTTP"; fi
+  if [ -z "$LIVE_HTTP" ] && [ -n "$LIVE_HTTPS" ]; then LIVE_HTTP="$LIVE_HTTPS"; fi
+  if [ -z "$LIVE_HTTPS" ] && [ "$socks_en" = "1" ]; then
+    LIVE_HTTP="$(fmt_hp "socks5" "$socks_h" "$socks_p")"
+    LIVE_HTTPS="$LIVE_HTTP"
+  fi
+fi
+
+if [ -z "$LIVE_HTTPS" ]; then
+  env_px="${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-${ALL_PROXY:-${all_proxy:-}}}}}}"
+  if [ -n "$env_px" ]; then
+    LIVE_HTTP="$env_px"
+    LIVE_HTTPS="$env_px"
+  fi
+fi
+[ -n "$LIVE_HTTPS" ] && LIVE_PX_CFG=1
+
+ROUTE_MODE="$(json_str "$PROF_FILE" "network_policy" | tr '[:upper:]' '[:lower:]')"
+case "$ROUTE_MODE" in
+  direct|system) ;;
+  *) if [ "$LIVE_PX_CFG" -eq 1 ]; then ROUTE_MODE="system"; else ROUTE_MODE="direct"; fi ;;
+esac
+
+EXPECTED_CC="$(json_str "$PROF_FILE" "observed_country" | tr '[:lower:]' '[:upper:]')"
+NET_VERIFIED_PF="$(json_bool "$PROF_FILE" "network_verified")"
+EXPECTED_TZ="$(json_str "$PROF_FILE" "timezone")"
+[ -z "$EXPECTED_TZ" ] && EXPECTED_TZ="UTC"
+REQ_SYS_PX="$(json_bool "$PROF_FILE" "system_proxy_required")"
+
+if [ "$NET_VERIFIED_PF" != "true" ] || is_blocked_cc "$EXPECTED_CC"; then
+  EXPECTED_CC=""
+fi
+case "$EXPECTED_CC" in
+  [A-Z][A-Z]) ;;
+  *) EXPECTED_CC="" ;;
+esac
+
+if [ "$ROUTE_MODE" = "system" ] && [ "$REQ_SYS_PX" = "true" ] && [ "$LIVE_PX_CFG" -ne 1 ] && [ -z "${AEGIS_MOCK_TRACE_V4:-}" ]; then
+  block_and_exit \
+    "Системный прокси выключен — клиент VPN не активен." \
+    "The system proxy is off — your VPN client is not active." \
+    "Включите свой VPN / FlClash перед запуском Claude." \
+    "Turn on your VPN / FlClash before launching Claude."
+fi
+
+CURL_BIN="/usr/bin/curl"
+[ -x "$CURL_BIN" ] || CURL_BIN="$(command -v curl 2>/dev/null || true)"
+if [ -z "$CURL_BIN" ] && [ -z "${AEGIS_MOCK_TRACE_V4:-}" ]; then
+  block_and_exit \
+    "Не найден системный curl — невозможно проверить безопасность маршрута." \
+    "System curl is missing — cannot verify route safety." \
+    "Проверьте системные утилиты macOS." \
+    "Verify macOS system utilities."
+fi
+
+pf_curl() {
+  if [ "$ROUTE_MODE" = "direct" ]; then
+    env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy NO_PROXY='*' no_proxy='*' \
+      "$CURL_BIN" -q --silent --show-error --proto '=https' --tlsv1.2 "$@" 2>/dev/null
+  elif [ "$LIVE_PX_CFG" -eq 1 ]; then
+    HTTP_PROXY="$LIVE_HTTP" HTTPS_PROXY="$LIVE_HTTPS" NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1" \
+      "$CURL_BIN" -q --silent --show-error --proto '=https' --tlsv1.2 "$@" 2>/dev/null
+  else
+    "$CURL_BIN" -q --silent --show-error --proto '=https' --tlsv1.2 "$@" 2>/dev/null
+  fi
+}
+
+# Phase 1: Parallel IPv4 + IPv6 Cloudflare Trace (zero Anthropic contact if VPN is off!)
+V4_RAW=""
+V6_RAW=""
+if [ -n "${AEGIS_MOCK_TRACE_V4:-}" ] || [ -n "${AEGIS_MOCK_TRACE_V6:-}" ]; then
+  [ "${AEGIS_MOCK_TRACE_V4:-}" != "__FAIL__" ] && V4_RAW="${AEGIS_MOCK_TRACE_V4:-}"
+  [ "${AEGIS_MOCK_TRACE_V6:-}" != "__FAIL__" ] && V6_RAW="${AEGIS_MOCK_TRACE_V6:-}"
+else
+  TMP_PF="$(mktemp -d "${TMPDIR:-/tmp}/aegis-pf.XXXXXX")"
+  trap 'rm -rf "$TMP_PF"' EXIT INT TERM
+  (
+    pf_curl --fail --connect-timeout 4 --max-time 6 --user-agent "AegisClaude/2.0" "https://cloudflare.com/cdn-cgi/trace" > "$TMP_PF/v4" \
+      || pf_curl --fail --connect-timeout 3 --max-time 5 --user-agent "AegisClaude/2.0" "https://1.1.1.1/cdn-cgi/trace" > "$TMP_PF/v4" \
+      || true
+  ) &
+  PID4=$!
+  (
+    pf_curl --fail --ipv6 --connect-timeout 2 --max-time 3 --user-agent "AegisClaude/2.0" "https://cloudflare.com/cdn-cgi/trace" > "$TMP_PF/v6" || true
+  ) &
+  PID6=$!
+  wait "$PID4" 2>/dev/null || true
+  wait "$PID6" 2>/dev/null || true
+  [ -f "$TMP_PF/v4" ] && V4_RAW="$(cat "$TMP_PF/v4")"
+  [ -f "$TMP_PF/v6" ] && V6_RAW="$(cat "$TMP_PF/v6")"
+  rm -rf "$TMP_PF"
+  trap - EXIT INT TERM
+fi
+
+V4_IP="$(printf '%s\n' "$V4_RAW" | sed -n 's/^ip=//p' | head -n 1 | tr -d '\r')"
+V4_LOC="$(printf '%s\n' "$V4_RAW" | sed -n 's/^loc=//p' | head -n 1 | tr -d '\r' | tr '[:lower:]' '[:upper:]')"
+V6_IP="$(printf '%s\n' "$V6_RAW" | sed -n 's/^ip=//p' | head -n 1 | tr -d '\r')"
+V6_LOC="$(printf '%s\n' "$V6_RAW" | sed -n 's/^loc=//p' | head -n 1 | tr -d '\r' | tr '[:lower:]' '[:upper:]')"
+
+if [ -z "$V4_IP" ]; then
+  block_and_exit \
+    "Нет связи через прокси / сеть недоступна (прокси не отвечает)." \
+    "Proxy or network is unreachable (the proxy did not respond)." \
+    "Проверьте, что FlClash запущен, прокси активен и есть доступ в интернет." \
+    "Make sure FlClash is running, your proxy is active, and the internet is reachable."
+fi
+
+if [ -z "$V4_LOC" ] || is_blocked_cc "$V4_LOC"; then
+  BAD_LOC="${V4_LOC:-UNKNOWN}"
+  EXP_RU=""
+  EXP_EN=""
+  if [ -n "$EXPECTED_CC" ]; then
+    EXP_RU=" (ожидалась страна: $EXPECTED_CC)"
+    EXP_EN=" (expected: $EXPECTED_CC)"
+  fi
+  block_and_exit \
+    "VPN / FlClash выключен или пропускает трафик напрямую — текущий выход: ${BAD_LOC}${EXP_RU}." \
+    "VPN / FlClash is off or leaking direct traffic — current exit country: ${BAD_LOC}${EXP_EN}." \
+    "Включите FlClash (режим Правила + TUN) и повторите запуск." \
+    "Turn on FlClash (Rule + TUN mode) and try again."
+fi
+
+if [ -n "$EXPECTED_CC" ] && [ "$V4_LOC" != "$EXPECTED_CC" ]; then
+  block_and_exit \
+    "Страна выхода изменилась: сейчас $V4_LOC, а профиль защиты настроен под $EXPECTED_CC (TZ=$EXPECTED_TZ)." \
+    "Exit country changed: currently $V4_LOC, while Runtime Guard is configured for $EXPECTED_CC (TZ=$EXPECTED_TZ)." \
+    "Включите свой основной прокси ($EXPECTED_CC) во FlClash. Если вы сменили прокси постоянно — обновите профиль в Aegis Claude → пункт [2]." \
+    "Switch back to your primary proxy ($EXPECTED_CC) in FlClash, or update Runtime Guard via option [2] in Aegis Claude."
+fi
+
+if [ -n "$V6_IP" ]; then
+  if [ -z "$V6_LOC" ] || is_blocked_cc "$V6_LOC" || [ "$V6_LOC" != "$V4_LOC" ]; then
+    BAD_V6="${V6_LOC:-UNKNOWN}"
+    block_and_exit \
+      "Обнаружена утечка IPv6: трафик IPv6 выходит через $BAD_V6 (основной IPv4: $V4_LOC)." \
+      "IPv6 leak detected: IPv6 traffic exits via $BAD_V6 (main IPv4: $V4_LOC)." \
+      "Включите режим TUN / VPN во FlClash или отключите IPv6 в настройках сети." \
+      "Enable TUN / VPN mode in FlClash or disable IPv6 in network settings."
+  fi
+fi
+
+# Phase 2: Keyless Anthropic gate probe (0 tokens, no credentials sent)
+HTTP_CODE="000"
+if [ -n "${AEGIS_MOCK_ANTHROPIC_CODE:-}" ]; then
+  HTTP_CODE="$AEGIS_MOCK_ANTHROPIC_CODE"
+else
+  ANT_OUT="$(pf_curl \
+    --connect-timeout 5 --max-time 8 \
+    --request POST \
+    --header "content-type: application/json" \
+    --header "anthropic-version: 2023-06-01" \
+    --data "{}" \
+    --output - \
+    --write-out "\n__http_status__:%{http_code}" \
+    --url "https://api.anthropic.com/v1/messages" || true)"
+  HTTP_CODE="$(printf '%s\n' "$ANT_OUT" | sed -n 's/^__http_status__:\([0-9][0-9][0-9]\)$/\1/p' | tail -n 1)"
+  [ -z "$HTTP_CODE" ] && HTTP_CODE="000"
+fi
+
+if [ "$HTTP_CODE" = "403" ]; then
+  block_and_exit \
+    "Выходной IP ($V4_LOC) заблокирован шлюзом Anthropic (HTTP 403 Request not allowed)." \
+    "Current exit IP ($V4_LOC) is blocked by the Anthropic gateway (HTTP 403 Request not allowed)." \
+    "Не входите с этого IP — замените прокси и проверьте маршрут через пункт [1] в Aegis Claude." \
+    "Do not sign in from this IP — switch to a clean proxy and verify via option [1] in Aegis Claude."
+fi
+
+case "$HTTP_CODE" in
+  200|201|202|204|400|401|409|422|429) ;;
+  *)
+    if [ "$HTTP_CODE" = "000" ]; then
+      CODE_NOTE_RU="таймаут соединения"
+      CODE_NOTE_EN="connection timeout"
+    else
+      CODE_NOTE_RU="HTTP $HTTP_CODE"
+      CODE_NOTE_EN="HTTP $HTTP_CODE"
+    fi
+    block_and_exit \
+      "Нет стабильного доступа к api.anthropic.com через прокси ($CODE_NOTE_RU)." \
+      "Cannot reach api.anthropic.com reliably through the proxy ($CODE_NOTE_EN)." \
+      "Проверьте работу прокси во FlClash и повторите запуск." \
+      "Check your proxy status in FlClash and try again."
+    ;;
+esac
+
+exit 0
+AEGIS_PREFLIGHT_EOF
+}
+
+ensure_macos_preflight_script() {
+  mkdir -p "$RUNTIME_DIR"
+  local pf="$RUNTIME_DIR/preflight.sh"
+  generate_posix_preflight_script | write_atomic "$pf"
+  chmod 0755 "$pf"
+}
+
 generate_posix_wrapper() {
-  # Section 3.2 character-accurate template with single-quote escaping
+  # Section 3.2 character-accurate template with single-quote escaping + Pre-flight Kill-Switch
   local target_name="$1"
   local target_bin="$2"
   local tz="$3"
   local loc="$4"
   local policy="$5"
 
-  local q_tz q_loc q_bin q_http q_https
+  local q_tz q_loc q_bin q_http q_https q_pf
   q_tz="$(sq_escape "$tz")"
   q_loc="$(sq_escape "$loc")"
   q_bin="$(sq_escape "$target_bin")"
   q_http="$(sq_escape "$SYS_PROXY_HTTP")"
   q_https="$(sq_escape "$SYS_PROXY_HTTPS")"
+  q_pf="$(sq_escape "$RUNTIME_DIR/preflight.sh")"
 
   printf '#!/bin/sh\n'
   printf '# aegis-runtime-profile-v1\n'
+  printf '# aegis-preflight-guard-v1\n'
+  printf "if [ ! -x '%s' ]; then\n" "$q_pf"
+  printf "  echo '[ERROR] Aegis preflight.sh is missing. Run Aegis Claude -> [2] Runtime Guard.' >&2\n"
+  printf '  exit 78\n'
+  printf 'fi\n'
+  printf "'%s' cli 'Claude Code' || exit \$?\n" "$q_pf"
   printf "export TZ='%s'\n" "$q_tz"
   printf "export LANG='%s'\n" "$q_loc"
   printf "export LC_ALL='%s'\n" "$q_loc"
@@ -277,6 +611,11 @@ install_macos_runtime_profile() {
   local make_desk_sc="${1:-0}"
   local make_br_sc="${2:-0}"
   mkdir -p "$RUNTIME_BIN"
+  local pf_script="$RUNTIME_DIR/preflight.sh"
+  backup_track_file "$pf_script"
+  generate_posix_preflight_script | write_atomic "$pf_script"
+  chmod 0755 "$pf_script"
+
   local real_cli=""
   real_cli="$(discover_macos_target "claude" || true)"
   local written_cli=""
@@ -291,10 +630,11 @@ install_macos_runtime_profile() {
     updated_rc="$(update_shell_profile_managed_block || true)"
   fi
 
-  local q_tz q_loc q_https
+  local q_tz q_loc q_https q_pf
   q_tz="$(sq_escape "$NET_TZ")"
   q_loc="$(sq_escape "$NET_LOCALE")"
   q_https="$(sq_escape "$SYS_PROXY_HTTPS")"
+  q_pf="$(sq_escape "$RUNTIME_DIR/preflight.sh")"
 
   local desk_launcher=""
   if [ -d "/Applications/Claude.app" ] || [ -d "$HOME_DIR/Applications/Claude.app" ]; then
@@ -303,6 +643,12 @@ install_macos_runtime_profile() {
     {
       printf '#!/bin/sh\n'
       printf '# aegis-desktop-launcher-v1\n'
+      printf '# aegis-preflight-guard-v1\n'
+      printf "if [ ! -x '%s' ]; then\n" "$q_pf"
+      printf "  echo '[ERROR] Aegis preflight.sh missing. Re-run Aegis Claude [2].' >&2\n"
+      printf '  exit 78\n'
+      printf 'fi\n'
+      printf "'%s' gui 'Claude Desktop' || exit \$?\n" "$q_pf"
       printf "export TZ='%s'\n" "$q_tz"
       printf "export LANG='%s'\n" "$q_loc"
       printf "export LC_ALL='%s'\n" "$q_loc"
@@ -332,6 +678,12 @@ install_macos_runtime_profile() {
     {
       printf '#!/bin/sh\n'
       printf '# aegis-browser-launcher-v1\n'
+      printf '# aegis-preflight-guard-v1\n'
+      printf "if [ ! -x '%s' ]; then\n" "$q_pf"
+      printf "  echo '[ERROR] Aegis preflight.sh missing. Re-run Aegis Claude [2].' >&2\n"
+      printf '  exit 78\n'
+      printf 'fi\n'
+      printf "'%s' gui 'Claude Web' || exit \$?\n" "$q_pf"
       printf "export TZ='%s'\n" "$q_tz"
       printf "export LANG='%s'\n" "$q_loc"
       printf "export LC_ALL='%s'\n" "$q_loc"
@@ -351,6 +703,17 @@ install_macos_runtime_profile() {
     fi
   fi
 
+  local safe_cc="" safe_ver="false" sys_req="false"
+  if [ "$NET_VERIFIED" -eq 1 ]; then
+    case "$NET_COUNTRY" in
+      RU|BY|CN|IR|KP|SY|CU|"") safe_cc="" ;;
+      *) safe_cc="$NET_COUNTRY"; safe_ver="true" ;;
+    esac
+  fi
+  if [ "$NET_ROUTE" = "system" ] && [ "$SYS_PROXY_CFG" -eq 1 ]; then
+    sys_req="true"
+  fi
+
   local prof="$RUNTIME_DIR/profile.json"
   backup_track_file "$prof"
   local esc_cli esc_wrap esc_desk esc_br
@@ -364,9 +727,11 @@ install_macos_runtime_profile() {
     printf '  "updated_at": "%s",\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
     printf '  "timezone": "%s",\n' "$NET_TZ"
     printf '  "locale": "%s",\n' "$NET_LOCALE"
-    printf '  "observed_country": "%s",\n' "$NET_COUNTRY"
+    printf '  "observed_country": "%s",\n' "$safe_cc"
     printf '  "network_policy": "%s",\n' "$NET_ROUTE"
-    printf '  "network_verified": %s,\n' "$([ "$NET_VERIFIED" -eq 1 ] && echo true || echo false)"
+    printf '  "network_verified": %s,\n' "$safe_ver"
+    printf '  "preflight_guard": true,\n'
+    printf '  "system_proxy_required": %s,\n' "$sys_req"
     printf '  "claude_dns": "system",\n'
     printf '  "shell_profile": "%s",\n' "$(printf '%s' "$updated_rc" | sed 's/\\/\\\\/g; s/"/\\"/g')"
     printf '  "desktop_launcher": "%s",\n' "$esc_desk"

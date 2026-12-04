@@ -334,14 +334,24 @@ render_local_audit() {
   [ -f "$RUNTIME_DIR/profile.json" ] && has_profile=1
 
   if [ "$has_profile" -eq 1 ]; then
-    local ptz ppol det
+    local ptz ppol pcc det has_pf=0
     ptz="$(profile_field timezone)"
     ppol="$(profile_field network_policy)"
-    det="$(join_dot "$(tr_text "Включён" "On")" "TZ=${ptz:-UTC}" "$(tr_text "маршрут" "route") $(upper "${ppol:-direct}")" "${claude_ver:+Claude v$claude_ver}" "$(tr_text "процессов" "processes"): $running_cnt")"
+    pcc="$(profile_field observed_country)"
+    [ -x "$RUNTIME_DIR/preflight.sh" ] && grep -Fq '"preflight_guard": true' "$RUNTIME_DIR/profile.json" 2>/dev/null && has_pf=1
+    if [ "$has_pf" -eq 1 ]; then
+      det="$(join_dot "$(tr_text "Включён" "On")" "Kill-Switch${pcc:+ ($pcc)}" "TZ=${ptz:-UTC}" "$(tr_text "маршрут" "route") $(upper "${ppol:-direct}")" "${claude_ver:+Claude v$claude_ver}" "$(tr_text "процессов" "processes"): $running_cnt")"
+    else
+      det="$(join_dot "$(tr_text "Включён без Kill-Switch" "Active without Kill-Switch")" "TZ=${ptz:-UTC}" "$(tr_text "маршрут" "route") $(upper "${ppol:-direct}")")"
+    fi
     if [ -x "$RUNTIME_BIN/claude" ] && ! runtime_bin_in_path; then
       ui_badge warn "Runtime Profile (CLI)" "$det · $(tr_text "не активен в PATH этого терминала" "not active in this terminal's PATH")"
       ui_advice_tr "Runtime Profile создан, но не активен в PATH" "Runtime Profile exists but is not active in PATH" \
         "Перезапустите терминал; если не помогло — повторите пункт [2]" "Restart the terminal; if it persists, re-run option [2]"
+    elif [ "$has_pf" -ne 1 ]; then
+      ui_badge warn "Runtime Profile (CLI)" "$det"
+      ui_advice_tr "Профиль защиты создан без предпускового Kill-Switch" "Runtime Profile was created without the pre-flight Kill-Switch" \
+        "Повторите пункт [2], чтобы блокировать запуск Claude без прокси" "Re-run option [2] to block Claude launches when VPN is off"
     else
       ui_badge ok "Runtime Profile (CLI)" "$det"
     fi
@@ -506,7 +516,14 @@ do_repair() {
 
   if [ "$interactive" -eq 1 ] && [ "$APPLY" -ne 1 ]; then
     printf '\n'
-    if ui_confirm "$(tr_text "Включить защиту среды и исправить настройки? Будет создана резервная копия." "Enable Runtime Guard and fix settings? A backup is created first.")" y; then
+    local def_ans="y" prompt_txt
+    if [ "$NET_VERIFIED" -eq 1 ]; then
+      prompt_txt="$(tr_text "Включить защиту среды, Kill-Switch и исправить настройки? Будет создана резервная копия." "Enable Runtime Guard, Kill-Switch and fix settings? A backup is created first.")"
+    else
+      def_ans="n"
+      prompt_txt="$(tr_text "Маршрут к Anthropic сейчас НЕ работает. Всё равно сохранить черновой профиль защиты?" "The Anthropic route is NOT working right now. Save a draft protection profile anyway?")"
+    fi
+    if ui_confirm "$prompt_txt" "$def_ans"; then
       do_apply=1
     else
       ui_note info "$(tr_text "Отменено, изменений нет." "Canceled, nothing changed.")"
@@ -545,7 +562,7 @@ do_repair() {
     fi
   fi
   ui_badge ok "$(tr_text "Резервная копия" "Backup ID")" "$BACKUP_CUR_ID"
-  ui_badge ok "Runtime Profile" "TZ=$NET_TZ · $(tr_text "локаль" "locale") $NET_LOCALE · $(tr_text "маршрут" "route") $(upper "$NET_ROUTE")"
+  ui_badge ok "Runtime Profile" "Kill-Switch · TZ=$NET_TZ · $(tr_text "локаль" "locale") $NET_LOCALE · $(tr_text "маршрут" "route") $(upper "$NET_ROUTE")"
   if [ "$do_desk_sc" -eq 1 ] && [ -f "$HOME_DIR/Desktop/Claude (Aegis Protected).command" ]; then
     ui_badge ok "$(tr_text "Ярлык Desktop" "Desktop shortcut")" "$HOME_DIR/Desktop/Claude (Aegis Protected).command"
   fi
@@ -555,40 +572,79 @@ do_repair() {
 }
 
 launch_protected_desktop_macos() {
-  if [ -x "$RUNTIME_DIR/Launch-ClaudeDesktop.command" ]; then
-    "$RUNTIME_DIR/Launch-ClaudeDesktop.command"
-    ui_badge ok "Claude Desktop" "$(tr_text "Запущен: часовой пояс региона VPN и блокировка утечки WebRTC UDP" "Launched with VPN-matched timezone and WebRTC UDP leak block")"
-  elif [ -d "/Applications/Claude.app" ] || [ -d "$HOME_DIR/Applications/Claude.app" ]; then
-    TZ="UTC" LANG="en_US.UTF-8" open -n -a "Claude" --args --force-webrtc-ip-handling-policy=disable_non_proxied_udp
-    ui_badge ok "Claude Desktop" "$(tr_text "Запущен с блокировкой утечки WebRTC UDP (TZ=UTC)" "Launched with WebRTC UDP leak block (TZ=UTC)")"
-    ui_note info "$(tr_text "Чтобы использовать часовой пояс региона VPN, включите защиту среды [2]." "Enable Runtime Guard [2] for a VPN-matched timezone.")"
-  else
+  if [ ! -d "/Applications/Claude.app" ] && [ ! -d "$HOME_DIR/Applications/Claude.app" ]; then
     ui_badge err "Claude Desktop" "$(tr_text "Claude.app не найден в /Applications" "Claude.app not found in /Applications")"
     return 1
   fi
+
+  ensure_macos_preflight_script
+  printf '  %s…%s %s\n' "$C_MUTED" "$C_RESET" "$(tr_text "Проверка прокси, региона выхода и отсутствия утечек IPv6…" "Checking proxy, exit country, and IPv6 leak safety…")"
+  if ! "$RUNTIME_DIR/preflight.sh" cli "Claude Desktop"; then
+    ui_badge err "Kill-Switch" "$(tr_text "Запуск Claude Desktop остановлен для защиты от утечки IP" "Claude Desktop launch stopped to prevent an IP leak")"
+    return 78
+  fi
+
+  detect_system_proxy
+  local ptz ploc ppol
+  ptz="$(profile_field timezone)"
+  ploc="$(profile_field locale)"
+  ppol="$(profile_field network_policy)"
+  [ -z "$ptz" ] && ptz="UTC"
+  [ -z "$ploc" ] && ploc="en_US.UTF-8"
+  if [ "$ppol" != "system" ] && [ "$ppol" != "direct" ]; then
+    if [ "$SYS_PROXY_CFG" -eq 1 ]; then ppol="system"; else ppol="direct"; fi
+  fi
+
+  if [ "$ppol" = "system" ] && [ "$SYS_PROXY_CFG" -eq 1 ] && [ -n "$SYS_PROXY_HTTPS" ]; then
+    TZ="$ptz" LANG="$ploc" LC_ALL="$ploc" open -n -a "Claude" --args --force-webrtc-ip-handling-policy=disable_non_proxied_udp --proxy-server="$SYS_PROXY_HTTPS"
+  else
+    TZ="$ptz" LANG="$ploc" LC_ALL="$ploc" open -n -a "Claude" --args --force-webrtc-ip-handling-policy=disable_non_proxied_udp
+  fi
+  ui_badge ok "Claude Desktop" "$(tr_text "Маршрут проверен · запущен с TZ=$ptz и блокировкой утечки WebRTC UDP" "Route verified · launched with TZ=$ptz and WebRTC UDP leak block")"
+  if [ ! -f "$RUNTIME_DIR/profile.json" ]; then
+    ui_note info "$(tr_text "Чтобы закрепить часовой пояс страны прокси и Kill-Switch в PATH, выполните пункт [2]." "Run option [2] to persist your proxy timezone and CLI Kill-Switch.")"
+  fi
+  return 0
 }
 
 launch_protected_browser_macos() {
-  local lbl
+  local lbl br_spec=""
   lbl="$(tr_text "Изолированный браузер" "Isolated browser")"
-  if [ -x "$RUNTIME_DIR/Launch-ClaudeBrowser.command" ]; then
-    "$RUNTIME_DIR/Launch-ClaudeBrowser.command" "$BROWSER_URL"
-    ui_badge ok "$lbl" "$(tr_text "Открыт: отдельные cookies и LocalStorage, часовой пояс региона VPN, защита WebRTC UDP" "Opened with isolated cookies/LocalStorage, VPN-matched timezone and WebRTC UDP guard")"
-    ui_note info "$(tr_text "При сбросе идентификаторов [5] профиль этого браузера очищается автоматически; основной браузер не затрагивается." "Reset [5] wipes this profile automatically without touching your main browser.")"
-    return 0
-  fi
-  local br_spec=""
   br_spec="$(discover_macos_browser || true)"
-  if [ -n "$br_spec" ]; then
-    local br_name="${br_spec%%|*}"
-    local br_bin="${br_spec#*|}"
-    mkdir -p "$AEGIS_HOME/browser-profile"
-    TZ="UTC" LANG="en_US.UTF-8" "$br_bin" --user-data-dir="$AEGIS_HOME/browser-profile" --no-first-run --no-default-browser-check --lang=en-US --force-webrtc-ip-handling-policy=disable_non_proxied_udp --enforce-webrtc-ip-permission-check "$BROWSER_URL" >/dev/null 2>&1 &
-    ui_badge ok "$lbl" "$br_name · $(tr_text "открыт отдельный профиль для claude.ai" "opened a separate profile for claude.ai")"
-    return 0
+  if [ -z "$br_spec" ]; then
+    ui_badge err "$lbl" "$(tr_text "Не найден Chrome, Brave, Edge, Vivaldi, Chromium или Arc в /Applications" "No Chromium browser (Chrome, Brave, Edge, Vivaldi, Chromium, Arc) found in /Applications")"
+    return 1
   fi
-  ui_badge err "$lbl" "$(tr_text "Не найден Chrome, Brave, Edge, Vivaldi, Chromium или Arc в /Applications" "No Chromium browser (Chrome, Brave, Edge, Vivaldi, Chromium, Arc) found in /Applications")"
-  return 1
+
+  ensure_macos_preflight_script
+  printf '  %s…%s %s\n' "$C_MUTED" "$C_RESET" "$(tr_text "Проверка прокси, региона выхода и отсутствия утечек IPv6…" "Checking proxy, exit country, and IPv6 leak safety…")"
+  if ! "$RUNTIME_DIR/preflight.sh" cli "Claude Web"; then
+    ui_badge err "Kill-Switch" "$(tr_text "Запуск браузера остановлен для защиты от утечки IP" "Browser launch stopped to prevent an IP leak")"
+    return 78
+  fi
+
+  detect_system_proxy
+  local br_name="${br_spec%%|*}"
+  local br_bin="${br_spec#*|}"
+  local ptz ploc ppol
+  ptz="$(profile_field timezone)"
+  ploc="$(profile_field locale)"
+  ppol="$(profile_field network_policy)"
+  [ -z "$ptz" ] && ptz="UTC"
+  [ -z "$ploc" ] && ploc="en_US.UTF-8"
+  if [ "$ppol" != "system" ] && [ "$ppol" != "direct" ]; then
+    if [ "$SYS_PROXY_CFG" -eq 1 ]; then ppol="system"; else ppol="direct"; fi
+  fi
+
+  mkdir -p "$AEGIS_HOME/browser-profile"
+  if [ "$ppol" = "system" ] && [ "$SYS_PROXY_CFG" -eq 1 ] && [ -n "$SYS_PROXY_HTTPS" ]; then
+    TZ="$ptz" LANG="$ploc" LC_ALL="$ploc" "$br_bin" --user-data-dir="$AEGIS_HOME/browser-profile" --no-first-run --no-default-browser-check --lang=en-US --force-webrtc-ip-handling-policy=disable_non_proxied_udp --enforce-webrtc-ip-permission-check --proxy-server="$SYS_PROXY_HTTPS" --proxy-bypass-list="localhost,127.0.0.1,::1" "$BROWSER_URL" >/dev/null 2>&1 &
+  else
+    TZ="$ptz" LANG="$ploc" LC_ALL="$ploc" "$br_bin" --user-data-dir="$AEGIS_HOME/browser-profile" --no-first-run --no-default-browser-check --lang=en-US --force-webrtc-ip-handling-policy=disable_non_proxied_udp --enforce-webrtc-ip-permission-check "$BROWSER_URL" >/dev/null 2>&1 &
+  fi
+  ui_badge ok "$lbl" "$br_name · $(tr_text "маршрут проверен · отдельные cookies, TZ=$ptz, защита WebRTC UDP" "route verified · separate cookies, TZ=$ptz, WebRTC UDP guard")"
+  ui_note info "$(tr_text "При сбросе идентификаторов [5] профиль этого браузера очищается автоматически; основной браузер не затрагивается." "Reset [5] wipes this profile automatically without touching your main browser.")"
+  return 0
 }
 
 do_restore_interactive() {
@@ -686,6 +742,8 @@ esac
 
 DASH_DIRTY=1
 DASH_GUARD=0
+DASH_GUARD_PF=0
+DASH_GUARD_CC=""
 DASH_GUARD_TZ=""
 DASH_GUARD_ROUTE=""
 DASH_CFG_PROBLEMS=0
@@ -694,12 +752,18 @@ dash_collect() {
   # Local-only probes: scutil proxy, profile.json, NTP/timezone, config audit. No network calls.
   detect_system_proxy
   DASH_GUARD=0
+  DASH_GUARD_PF=0
+  DASH_GUARD_CC=""
   DASH_GUARD_TZ=""
   DASH_GUARD_ROUTE=""
   if [ -f "$RUNTIME_DIR/profile.json" ]; then
     DASH_GUARD=1
     DASH_GUARD_TZ="$(profile_field timezone)"
     DASH_GUARD_ROUTE="$(profile_field network_policy)"
+    DASH_GUARD_CC="$(profile_field observed_country)"
+    if [ -x "$RUNTIME_DIR/preflight.sh" ] && grep -Fq '"preflight_guard": true' "$RUNTIME_DIR/profile.json" 2>/dev/null; then
+      DASH_GUARD_PF=1
+    fi
   fi
   detect_macos_time_and_ntp
   run_macos_config_audit
@@ -755,8 +819,10 @@ dash_render() {
 
   # 3. Runtime Guard
   lbl="$(tr_text "Защита Runtime" "Runtime Guard")"
-  if [ "$DASH_GUARD" -eq 1 ]; then
-    ui_badge active "$lbl" "$(tr_text "Включена" "On") (TZ=${DASH_GUARD_TZ:-UTC} · $(tr_text "маршрут" "route") $(upper "${DASH_GUARD_ROUTE:-direct}"))"
+  if [ "$DASH_GUARD" -eq 1 ] && [ "$DASH_GUARD_PF" -eq 1 ]; then
+    ui_badge active "$lbl" "$(tr_text "Включена" "On") (Kill-Switch${DASH_GUARD_CC:+ · $DASH_GUARD_CC} · TZ=${DASH_GUARD_TZ:-UTC} · $(upper "${DASH_GUARD_ROUTE:-direct}"))"
+  elif [ "$DASH_GUARD" -eq 1 ]; then
+    ui_badge warn "$lbl" "$(tr_text "Нужно обновление [2] для включения Kill-Switch" "Re-run [2] to enable Kill-Switch")"
   else
     ui_badge muted "$lbl" "$(tr_text "Выключена — выберите [2]" "Off — choose [2]")"
   fi
@@ -807,9 +873,9 @@ menu_texts() {
   )
   MENU_H=(
     "$(tr_text "Проверяет маршрут к Anthropic, IPv6, UDP STUN, DNS, ASN и конфигурацию без изменений в системе" "Checks the Anthropic route, IPv6, UDP STUN, DNS, ASN and configs without changing anything")"
-    "$(tr_text "Изолирует часовой пояс и прокси для CLI, создаёт защищённые ярлыки Claude Desktop и браузера" "Isolates timezone and proxy for the CLI, creates protected Claude Desktop and browser shortcuts")"
-    "$(tr_text "Часовой пояс региона VPN и блокировка утечки WebRTC UDP" "VPN-matched timezone and WebRTC UDP leak block")"
-    "$(tr_text "Отдельный профиль без cookies основного браузера; очищается при сбросе [5]" "Separate profile without your main browser cookies; wiped by reset [5]")"
+    "$(tr_text "Включает Kill-Switch против запуска без VPN, изолирует TZ/прокси и создаёт ярлыки Desktop и браузера" "Enables Kill-Switch against unproxied launches, isolates TZ/proxy, and creates Desktop & browser shortcuts")"
+    "$(tr_text "Проверяет прокси перед стартом + часовой пояс региона VPN и блокировка утечки WebRTC UDP" "Verifies proxy before launch + VPN-matched timezone and WebRTC UDP leak block")"
+    "$(tr_text "Проверяет прокси перед стартом + отдельный профиль без cookies личного браузера (очищается в [5])" "Verifies proxy before launch + separate profile without personal browser cookies (wiped in [5])")"
     "$(tr_text "Удаляет machineID, ant-did, соли телеметрии и профиль браузера Aegis. Диалоги и MEMORY.md сохраняются" "Removes machineID, ant-did, telemetry salts and the Aegis browser profile. Chats and MEMORY.md are kept")"
     "$(tr_text "Возвращает исходный PATH и файлы настроек с проверкой SHA-256" "Restores the original PATH and config files (SHA-256 verified)")"
     ""

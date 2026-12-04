@@ -51,6 +51,7 @@ $libRoot = Join-Path $PSScriptRoot 'lib'
 . (Join-Path $libRoot 'NetworkTime.ps1')
 . (Join-Path $libRoot 'ConfigAudit.ps1')
 . (Join-Path $libRoot 'NetworkCheck.ps1')
+. (Join-Path $libRoot 'PreflightGuard.ps1')
 . (Join-Path $libRoot 'RuntimeProfile.ps1')
 
 Initialize-AegisConsole
@@ -246,10 +247,18 @@ function Show-AegisLocalAudit {
     Write-AegisSection (Select-Text 'Локальная среда, прокси и настройки Claude' 'Local environment, proxy & Claude settings')
 
     $rt = Get-AegisRuntimeProfileStatus
-    if ($rt.Active -and $rt.PathIntegrated) {
+    if ($rt.Active -and $rt.PathIntegrated -and $rt.PreflightGuard) {
+        $countryInfo = if (-not [string]::IsNullOrWhiteSpace($rt.ObservedCountry)) { " · $($rt.ObservedCountry)" } else { '' }
         Write-AegisBadge -Status 'ok' -Label 'Runtime Profile (CLI)' -Detail (
-            Select-Text "Включён · TZ=$($rt.Timezone) · $($rt.Locale) · маршрут $(Format-AegisRouteName $rt.NetworkPolicy)" "On · TZ=$($rt.Timezone) · $($rt.Locale) · route $(Format-AegisRouteName $rt.NetworkPolicy)"
+            Select-Text "Включён · Kill-Switch$countryInfo · TZ=$($rt.Timezone) · $($rt.Locale) · маршрут $(Format-AegisRouteName $rt.NetworkPolicy)" "On · Kill-Switch$countryInfo · TZ=$($rt.Timezone) · $($rt.Locale) · route $(Format-AegisRouteName $rt.NetworkPolicy)"
         )
+    } elseif ($rt.Active -and $rt.PathIntegrated) {
+        Write-AegisBadge -Status 'warn' -Label 'Runtime Profile (CLI)' -Detail (
+            Select-Text "Включён без Kill-Switch — повторите пункт [2], чтобы блокировать запуск без VPN" "Active without Kill-Switch — re-run option [2] to block launches when VPN is off"
+        )
+        Add-AegisAdvice `
+            -ProblemRu 'Профиль защиты создан в старой версии без Kill-Switch' -ProblemEn 'Runtime Profile was created without the pre-flight Kill-Switch' `
+            -ActionRu 'Повторите пункт [2], чтобы добавить проверку прокси перед запуском Claude' -ActionEn 'Re-run option [2] to enable pre-launch proxy verification'
     } elseif ($rt.Active) {
         Write-AegisBadge -Status 'warn' -Label 'Runtime Profile (CLI)' -Detail (Select-Text 'Создан, но не активен в PATH пользователя' 'Created, but not active in the user PATH')
         Add-AegisAdvice `
@@ -373,9 +382,14 @@ function Render-AegisDashboard {
     }
 
     $rtLabel = Select-Text 'Защита Runtime' 'Runtime Guard'
-    if ($rt.Active -and $rt.PathIntegrated) {
+    if ($rt.Active -and $rt.PathIntegrated -and $rt.PreflightGuard) {
+        $lockSuffix = if (-not [string]::IsNullOrWhiteSpace($rt.ObservedCountry)) { " · $($rt.ObservedCountry)" } else { '' }
         Write-AegisBadge -Status 'active' -Label $rtLabel -Detail (
-            Select-Text "Включена (TZ=$($rt.Timezone) · маршрут $(Format-AegisRouteName $rt.NetworkPolicy))" "On (TZ=$($rt.Timezone) · route $(Format-AegisRouteName $rt.NetworkPolicy))"
+            Select-Text "Включена (Kill-Switch$lockSuffix · TZ=$($rt.Timezone) · $(Format-AegisRouteName $rt.NetworkPolicy))" "On (Kill-Switch$lockSuffix · TZ=$($rt.Timezone) · $(Format-AegisRouteName $rt.NetworkPolicy))"
+        )
+    } elseif ($rt.Active -and $rt.PathIntegrated) {
+        Write-AegisBadge -Status 'warn' -Label $rtLabel -Detail (
+            Select-Text 'Нужно обновление [2] для включения Kill-Switch' 'Re-run [2] to enable Kill-Switch'
         )
     } elseif ($rt.Active) {
         Write-AegisBadge -Status 'warn' -Label $rtLabel -Detail (
@@ -476,7 +490,7 @@ function Invoke-ActionRepair {
     Write-AegisSection (Select-Text 'План изменений' 'Planned changes')
     if ($cliTargets.Count -gt 0) {
         foreach ($t in $cliTargets) {
-            Write-AegisBadge -Status 'active' -Label (Select-Text "Обёртка CLI ($($t.Name))" "CLI wrapper ($($t.Name))") -Detail "TZ=$($netRep.RecommendedTimezone) · $($netRep.RecommendedLocale) · $routeName $(Get-AegisGlyph 'arrow') $($t.Executable)"
+            Write-AegisBadge -Status 'active' -Label (Select-Text "Обёртка CLI ($($t.Name))" "CLI wrapper ($($t.Name))") -Detail "Kill-Switch · TZ=$($netRep.RecommendedTimezone) · $($netRep.RecommendedLocale) · $routeName $(Get-AegisGlyph 'arrow') $($t.Executable)"
         }
     } else {
         Write-AegisBadge -Status 'info' -Label (Select-Text 'Обёртка CLI (claude)' 'CLI wrapper (claude)') -Detail (Select-Text 'Claude Code CLI не найден в PATH — профиль и защита Desktop будут сохранены' 'Claude Code CLI not found in PATH — the profile and Desktop guard will still be saved')
@@ -513,9 +527,9 @@ function Invoke-ActionRepair {
 
     if ($InteractiveMode -and -not $Apply) {
         $confirmed = Read-AegisConfirm `
-            -PromptRu 'Применить защиту (будет создана резервная копия)?' `
-            -PromptEn 'Apply protection now (a backup will be created)?' `
-            -DefaultYes $true
+            -PromptRu $(if ($netRep.RouteVerified) { 'Применить защиту и Kill-Switch (будет создана резервная копия)?' } else { 'Маршрут к Anthropic сейчас НЕ работает. Всё равно сохранить черновой профиль защиты?' }) `
+            -PromptEn $(if ($netRep.RouteVerified) { 'Apply protection & Kill-Switch now (a backup will be created)?' } else { 'The Anthropic route is NOT working right now. Save a draft protection profile anyway?' }) `
+            -DefaultYes ([bool]$netRep.RouteVerified)
         if (-not $confirmed) {
             Write-AegisLine (Select-Text '  Отменено, изменения не внесены.' '  Canceled, nothing was changed.') 'muted'
             return 0
@@ -688,14 +702,28 @@ function Invoke-ActionResetIdentity {
 function Invoke-ActionLaunchDesktop {
     Write-AegisHeader -Subtitle (Select-Text 'Защищённый запуск Claude Desktop' 'Protected Claude Desktop Launch')
     Write-Host ''
+    Write-AegisStep (Select-Text 'Проверка прокси, региона выхода и отсутствия утечек IPv6…' 'Checking proxy, exit country, and IPv6 leak safety…')
     $res = Start-AegisProtectedDesktop
     if ($res.Ok) {
         Write-AegisBadge -Status 'ok' -Label 'Claude Desktop' -Detail (
             Select-Text `
-                "Запущен с изоляцией часового пояса и локали и защитой WebRTC UDP ($($res.Path))" `
-                "Launched with timezone/locale isolation and WebRTC UDP protection ($($res.Path))"
+                "Маршрут проверен · запущен с изоляцией часового пояса и защитой WebRTC UDP ($($res.Path))" `
+                "Route verified · launched with timezone isolation and WebRTC UDP guard ($($res.Path))"
         )
         return 0
+    }
+    if ($res.Blocked) {
+        Write-AegisBadge -Status 'err' -Label 'Kill-Switch' -Detail (
+            Select-Text 'Запуск Claude Desktop остановлен для защиты от утечки IP' 'Claude Desktop launch stopped to prevent an IP leak'
+        )
+        if (-not [string]::IsNullOrWhiteSpace($res.Message)) {
+            foreach ($ln in ($res.Message -split "`r?`n")) {
+                if (-not [string]::IsNullOrWhiteSpace($ln)) {
+                    Write-AegisLine ('  ' + $ln.Trim()) 'warn'
+                }
+            }
+        }
+        return 78
     }
     Write-AegisBadge -Status 'err' -Label 'Claude Desktop' -Detail (
         Select-Text 'Claude Desktop не найден на этом компьютере.' 'Claude Desktop is not installed on this PC.'
@@ -706,12 +734,13 @@ function Invoke-ActionLaunchDesktop {
 function Invoke-ActionLaunchBrowser {
     Write-AegisHeader -Subtitle (Select-Text 'Изолированный браузер для Claude' 'Isolated Browser for Claude')
     Write-Host ''
+    Write-AegisStep (Select-Text 'Проверка прокси, региона выхода и отсутствия утечек IPv6…' 'Checking proxy, exit country, and IPv6 leak safety…')
     $res = Start-AegisProtectedBrowser -Url $BrowserUrl
     if ($res.Ok) {
         Write-AegisBadge -Status 'ok' -Label "Aegis Browser ($($res.Browser))" -Detail (
             Select-Text `
-                "Открыт с отдельными cookies и LocalStorage, часовым поясом VPN и защитой WebRTC UDP ($($res.Path))" `
-                "Opened with separate cookies/LocalStorage, VPN timezone and WebRTC UDP guard ($($res.Path))"
+                "Маршрут проверен · открыт с отдельными cookies, часовым поясом VPN и защитой WebRTC UDP ($($res.Path))" `
+                "Route verified · opened with separate cookies, VPN timezone and WebRTC UDP guard ($($res.Path))"
         )
         Write-Host ''
         Write-AegisNote (
@@ -720,6 +749,19 @@ function Invoke-ActionLaunchBrowser {
                 'Sign in to claude.ai or open OAuth links from the Claude app here. Reset [5] wipes this profile automatically; your main browser is not affected.'
         )
         return 0
+    }
+    if ($res.Blocked) {
+        Write-AegisBadge -Status 'err' -Label 'Kill-Switch' -Detail (
+            Select-Text 'Запуск браузера остановлен для защиты от утечки IP' 'Browser launch stopped to prevent an IP leak'
+        )
+        if (-not [string]::IsNullOrWhiteSpace($res.Message)) {
+            foreach ($ln in ($res.Message -split "`r?`n")) {
+                if (-not [string]::IsNullOrWhiteSpace($ln)) {
+                    Write-AegisLine ('  ' + $ln.Trim()) 'warn'
+                }
+            }
+        }
+        return 78
     }
     Write-AegisBadge -Status 'err' -Label 'Aegis Browser' -Detail (
         Select-Text 'Не найден Chrome, Edge, Brave, Vivaldi или Яндекс.Браузер.' 'No Chromium-based browser found (Chrome, Edge, Brave, Vivaldi, Yandex).'
@@ -768,19 +810,19 @@ function Get-AegisMenuItems {
             Id    = 'repair'
             Key   = '2'
             Label = (Select-Text 'Включить защиту среды и создать ярлыки (Runtime Guard)' 'Enable Runtime Guard & create shortcuts')
-            Hint  = (Select-Text 'Изолирует часовой пояс и прокси для CLI, создаёт защищённые ярлыки Claude Desktop и браузера' 'Isolates timezone and proxy for the CLI, creates protected Claude Desktop and browser shortcuts')
+            Hint  = (Select-Text 'Включает Kill-Switch против запуска без VPN, изолирует TZ/прокси и создаёт ярлыки Desktop и браузера' 'Enables Kill-Switch against unproxied launches, isolates TZ/proxy, and creates Desktop & browser shortcuts')
         },
         [PSCustomObject]@{
             Id    = 'desktop'
             Key   = '3'
             Label = (Select-Text 'Запустить Claude Desktop в защищённом режиме' 'Launch Claude Desktop in protected mode')
-            Hint  = (Select-Text 'Часовой пояс региона VPN и блокировка утечки WebRTC UDP' 'VPN-matched timezone and WebRTC UDP leak block')
+            Hint  = (Select-Text 'Проверяет прокси перед стартом + часовой пояс региона VPN и блокировка утечки WebRTC UDP' 'Verifies proxy before launch + VPN-matched timezone and WebRTC UDP leak block')
         },
         [PSCustomObject]@{
             Id    = 'browser'
             Key   = '4'
             Label = (Select-Text 'Открыть изолированный браузер для claude.ai' 'Open isolated browser for claude.ai')
-            Hint  = (Select-Text 'Отдельный профиль без cookies основного браузера; очищается при сбросе [5]' 'Separate profile without your main browser cookies; wiped by reset [5]')
+            Hint  = (Select-Text 'Проверяет прокси перед стартом + отдельный профиль без cookies личного браузера (очищается в [5])' 'Verifies proxy before launch + separate profile without personal browser cookies (wiped in [5])')
         },
         [PSCustomObject]@{
             Id    = 'reset'

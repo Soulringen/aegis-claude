@@ -283,7 +283,15 @@ function Get-AegisGeoRegion {
 
     $effectiveCountry = if (-not [string]::IsNullOrWhiteSpace($CloudflareLoc)) { $CloudflareLoc } else { $geoCountry }
     $tz = if (Test-ValidIanaTimezone -Tz $geoTz) { $geoTz } elseif (Test-ValidIanaTimezone -Tz $IpApiTimezone) { $IpApiTimezone } else { Get-CountryFallbackTimezone -CountryCode $effectiveCountry }
-    $locale = if (-not [string]::IsNullOrWhiteSpace($effectiveCountry)) { Convert-CountryToLocale -CountryCode $effectiveCountry } else { 'en_US.UTF-8' }
+    $sensitiveIana = @(
+        'Europe/Moscow', 'Europe/Minsk', 'Europe/Kaliningrad', 'Europe/Samara', 'Europe/Volgograd',
+        'Asia/Yekaterinburg', 'Asia/Omsk', 'Asia/Novosibirsk', 'Asia/Krasnoyarsk', 'Asia/Irkutsk',
+        'Asia/Yakutsk', 'Asia/Vladivostok', 'Asia/Shanghai', 'Asia/Urumqi', 'Asia/Tehran', 'Asia/Pyongyang'
+    )
+    if ($effectiveCountry -in @('RU', 'BY', 'CN', 'IR', 'KP', 'SY', 'CU') -or ($sensitiveIana -contains $tz)) {
+        $tz = 'UTC'
+    }
+    $locale = if (-not [string]::IsNullOrWhiteSpace($effectiveCountry) -and $effectiveCountry -notin @('RU', 'BY', 'CN', 'IR', 'KP', 'SY', 'CU')) { Convert-CountryToLocale -CountryCode $effectiveCountry } else { 'en_US.UTF-8' }
 
     return [PSCustomObject]@{
         Disagreement   = $false
