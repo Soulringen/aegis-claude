@@ -22,7 +22,8 @@ param(
     [string]$App = 'Claude',
     [string]$MockTraceV4 = '',
     [string]$MockTraceV6 = '',
-    [int]$MockAnthropicCode = -1
+    [int]$MockAnthropicCode = -1,
+    [switch]$MockMsixInstalled
 )
 
 Set-StrictMode -Version 2.0
@@ -57,9 +58,9 @@ function Read-SmallJson {
 }
 
 $aegisHome = if (-not [string]::IsNullOrWhiteSpace($env:AEGIS_CLAUDE_HOME)) {
-    $env:AEGIS_CLAUDE_HOME
+    [System.IO.Path]::GetFullPath($env:AEGIS_CLAUDE_HOME).TrimEnd('\')
 } else {
-    Join-Path $env:USERPROFILE '.aegis-claude'
+    Join-Path $env:LOCALAPPDATA 'AegisClaude'
 }
 
 $uiLang = 'en'
@@ -268,6 +269,25 @@ function Parse-CfTrace {
 }
 
 $prof = Read-SmallJson -Path (Join-Path $aegisHome 'runtime\profile.json')
+
+# Block Microsoft Store (MSIX) Claude Desktop unconditionally: AppX activation bypasses process TZ isolation
+if ($App -eq 'Claude Desktop') {
+    $msixFound = [bool]$MockMsixInstalled
+    if (-not $msixFound) {
+        try {
+            $msixPkgs = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*Claude*' -or $_.Publisher -like '*Anthropic*' })
+            if ($msixPkgs.Count -gt 0) { $msixFound = $true }
+        } catch {}
+    }
+    if ($msixFound) {
+        Show-BlockAndExit `
+            -ReasonRu 'Установлена версия Claude Desktop из Microsoft Store (MSIX) — в Windows она обходит изоляцию часового пояса и раскрывает системный пояс ОС.' `
+            -ReasonEn 'The Microsoft Store (MSIX) version of Claude Desktop is installed — on Windows it bypasses timezone isolation and exposes your OS timezone.' `
+            -ActionRu 'Удалите Claude из Microsoft Store (или через пункт [2] в Aegis Claude) и скачайте обычный установщик с https://claude.ai/download (либо работайте через ярлык Claude Web).' `
+            -ActionEn 'Uninstall Claude from Microsoft Store (or via option [2] in Aegis Claude) and download the standard installer from https://claude.ai/download (or use Claude Web).'
+    }
+}
+
 $sysPx = Get-LiveSystemProxy
 
 $routeMode = ([string](Get-JsonProp $prof 'network_policy' '')).ToLowerInvariant()

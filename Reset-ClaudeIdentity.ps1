@@ -611,6 +611,15 @@ if ($Apply) {
 if ($Force -and -not $Apply) {
     Write-AegisNote (Select-Text 'Параметр -Force без -Apply игнорируется.' '-Force is ignored without -Apply.')
 }
+try {
+    $msixPreview = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*Claude*' -or $_.Publisher -like '*Anthropic*' })
+    if ($msixPreview.Count -gt 0) {
+        Write-Host ''
+        Write-AegisBadge -Status 'err' -Label 'Claude Desktop' -Detail (
+            Select-Text 'Обнаружена запрещённая версия из Microsoft Store — удалите её в пункте [2] и скачайте с claude.ai/download' 'Blocked Microsoft Store version detected — remove it in option [2] and install from claude.ai/download'
+        )
+    }
+} catch {}
 
 Write-AegisSection (Select-Text 'Текущие идентификаторы' 'Current identifiers')
 Show-IdentityMarkers
@@ -720,6 +729,20 @@ foreach ($cfg in $configEdits) {
 
 Write-AegisSection (Select-Text 'Идентификаторы после сброса' 'Identifiers after reset')
 Show-IdentityMarkers
+
+$msixStillInstalled = $false
+try {
+    $msixCheck = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*Claude*' -or $_.Publisher -like '*Anthropic*' })
+    if ($msixCheck.Count -gt 0) { $msixStillInstalled = $true }
+} catch {}
+if ($msixStillInstalled) {
+    Write-Host ''
+    Write-AegisNote (
+        Select-Text `
+            'Внимание: на ПК установлена версия Claude Desktop из Microsoft Store — она не изолирует часовой пояс Windows и заблокирована в Aegis. Удалите её (через пункт [2] в меню Aegis или Параметры Windows → Приложения) и скачайте обычную версию с https://claude.ai/download' `
+            'Warning: the Microsoft Store version of Claude Desktop is installed — it cannot isolate your Windows timezone and is blocked by Aegis. Uninstall it (via option [2] in Aegis or Windows Settings → Apps) and install from https://claude.ai/download'
+    ) 'warn' 'warn'
+}
 
 if ($failed.Count -eq 0) {
     Wait-Exit 0 (Select-Text 'Готово. Локальные идентификаторы удалены.' 'Done. Local identifiers removed.') 'ok'

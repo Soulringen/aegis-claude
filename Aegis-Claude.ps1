@@ -269,7 +269,18 @@ function Show-AegisLocalAudit {
     }
 
     $desk = Find-AegisClaudeDesktop
-    if ($desk.Installed) {
+    if ($desk.BlockedStore) {
+        Write-AegisBadge -Status 'err' -Label 'Claude Desktop' -Detail (
+            Select-Text `
+                'Версия из Microsoft Store запрещена (не изолирует системный часовой пояс Windows)' `
+                'Microsoft Store version blocked (cannot isolate your Windows OS timezone)'
+        )
+        Add-AegisAdvice -Severity 'err' `
+            -ProblemRu 'Установлена версия Claude Desktop из Microsoft Store (MSIX) — она раскрывает системный часовой пояс Windows' `
+            -ProblemEn 'The Microsoft Store (MSIX) version of Claude Desktop is installed — it exposes your Windows timezone' `
+            -ActionRu 'Удалите пакет Microsoft Store через пункт [2] и скачайте обычный установщик с https://claude.ai/download' `
+            -ActionEn 'Remove the Microsoft Store package via option [2] and download the standard installer from https://claude.ai/download'
+    } elseif ($desk.Installed) {
         $launcherReady = (-not [string]::IsNullOrWhiteSpace($rt.DesktopLauncher))
         $kindText = Get-AegisInstallKindText $desk.Kind
         Write-AegisBadge -Status $(if ($launcherReady) { 'ok' } else { 'info' }) -Label 'Claude Desktop' -Detail (
@@ -278,7 +289,7 @@ function Show-AegisLocalAudit {
                 "Installed ($kindText) · protected launch: $(if ($launcherReady) { 'ready' } else { 'created via [2]' })"
         )
     } else {
-        Write-AegisBadge -Status 'muted' -Label 'Claude Desktop' -Detail (Select-Text 'Не установлен' 'Not installed')
+        Write-AegisBadge -Status 'muted' -Label 'Claude Desktop' -Detail (Select-Text 'Не установлен (ставьте только с claude.ai/download, не из Microsoft Store)' 'Not installed (install from claude.ai/download, not Microsoft Store)')
     }
 
     $nt = Get-AegisNetworkTimeStatus -ObservedCountry $ObservedCountry
@@ -399,18 +410,21 @@ function Render-AegisDashboard {
         Write-AegisBadge -Status 'muted' -Label $rtLabel -Detail (Select-Text 'Выключена — выберите [2]' 'Off — choose [2]')
     }
 
+    $deskDash = Find-AegisClaudeDesktop
     $tzExposed = ($nt.SensitiveTimeZone -and -not $rt.Active)
-    $envOk = ($nt.NtpHealthy -and $cfg.Healthy -and -not $tzExposed)
+    $envOk = ($nt.NtpHealthy -and $cfg.Healthy -and -not $tzExposed -and -not $deskDash.BlockedStore)
     $envLabel = Select-Text 'Параметры среды' 'Environment'
     if ($envOk) {
         $tzPart = if ($nt.SensitiveTimeZone) { Select-Text 'пояс ОС изолирован' 'OS timezone isolated' } else { Select-Text "пояс ОС: $($nt.SystemTimeZone)" "OS timezone: $($nt.SystemTimeZone)" }
         Write-AegisBadge -Status 'ok' -Label $envLabel -Detail ((Select-Text 'NTP в норме · конфигурация проверена · ' 'NTP OK · configuration verified · ') + $tzPart)
     } else {
         $parts = New-Object System.Collections.Generic.List[string]
+        if ($deskDash.BlockedStore) { [void]$parts.Add((Select-Text 'удалите Claude из Microsoft Store' 'uninstall Microsoft Store Claude')) }
         if (-not $nt.NtpHealthy) { [void]$parts.Add((Select-Text 'NTP выключен' 'NTP off')) }
         if ($tzExposed) { [void]$parts.Add((Select-Text 'пояс ОС виден приложению' 'OS timezone visible to the app')) }
         if (-not $cfg.Healthy) { [void]$parts.Add((Select-Text 'есть замечания к настройкам' 'settings need attention')) }
-        Write-AegisBadge -Status 'warn' -Label $envLabel -Detail ($parts -join ' · ')
+        $envSev = if ($deskDash.BlockedStore) { 'err' } else { 'warn' }
+        Write-AegisBadge -Status $envSev -Label $envLabel -Detail ($parts -join ' · ')
     }
 }
 
@@ -496,11 +510,17 @@ function Invoke-ActionRepair {
         Write-AegisBadge -Status 'info' -Label (Select-Text 'Обёртка CLI (claude)' 'CLI wrapper (claude)') -Detail (Select-Text 'Claude Code CLI не найден в PATH — профиль и защита Desktop будут сохранены' 'Claude Code CLI not found in PATH — the profile and Desktop guard will still be saved')
     }
 
-    if ($deskInfo.Installed) {
+    if ($deskInfo.BlockedStore) {
+        Write-AegisBadge -Status 'err' -Label (Select-Text 'Защита Desktop' 'Desktop guard') -Detail (
+            Select-Text `
+                'Версия из Microsoft Store запрещена (раскрывает часовой пояс Windows) — ярлык Desktop создан не будет' `
+                'Microsoft Store version is blocked (exposes Windows timezone) — no Desktop shortcut will be created'
+        )
+    } elseif ($deskInfo.Installed) {
         Write-AegisBadge -Status 'active' -Label (Select-Text 'Защита Desktop' 'Desktop guard') -Detail (
             Select-Text `
-                "Защищённый запуск Claude Desktop (TZ=$($netRep.RecommendedTimezone) + блокировка WebRTC UDP)" `
-                "Protected Claude Desktop launch (TZ=$($netRep.RecommendedTimezone) + WebRTC UDP block)"
+                "Защищённый запуск Claude Desktop (Kill-Switch + TZ=$($netRep.RecommendedTimezone) + блокировка WebRTC UDP)" `
+                "Protected Claude Desktop launch (Kill-Switch + TZ=$($netRep.RecommendedTimezone) + WebRTC UDP block)"
         )
     }
     if ($brInfo.Found) {
@@ -533,6 +553,25 @@ function Invoke-ActionRepair {
         if (-not $confirmed) {
             Write-AegisLine (Select-Text '  Отменено, изменения не внесены.' '  Canceled, nothing was changed.') 'muted'
             return 0
+        }
+        if ($deskInfo.BlockedStore) {
+            $rmStore = Read-AegisConfirm `
+                -PromptRu 'Удалить небезопасную версию Claude из Microsoft Store сейчас (диалоги сохранятся)?' `
+                -PromptEn 'Uninstall the unsafe Microsoft Store version of Claude now (chats will be kept)?' `
+                -DefaultYes $true
+            if ($rmStore) {
+                $rmRes = Remove-AegisMsixClaudePackages
+                if ($rmRes.Ok) {
+                    Write-AegisBadge -Status 'ok' -Label 'Microsoft Store' -Detail (
+                        Select-Text 'Пакет удалён — скачайте обычную версию с https://claude.ai/download' 'Store package removed — download the standard version from https://claude.ai/download'
+                    )
+                    $deskInfo = Find-AegisClaudeDesktop
+                } else {
+                    Write-AegisBadge -Status 'err' -Label 'Microsoft Store' -Detail (
+                        Select-Text "Не удалось удалить автоматически ($($rmRes.Error)) — удалите через Параметры Windows → Приложения" "Could not uninstall automatically ($($rmRes.Error)) — remove via Windows Settings → Apps"
+                    )
+                }
+            }
         }
         if ($deskInfo.Installed -and -not $makeShortcut) {
             $makeShortcut = Read-AegisConfirm `
@@ -702,6 +741,45 @@ function Invoke-ActionResetIdentity {
 function Invoke-ActionLaunchDesktop {
     Write-AegisHeader -Subtitle (Select-Text 'Защищённый запуск Claude Desktop' 'Protected Claude Desktop Launch')
     Write-Host ''
+    $deskCheck = Find-AegisClaudeDesktop
+    if ($deskCheck.BlockedStore) {
+        Write-AegisBadge -Status 'err' -Label 'Claude Desktop' -Detail (
+            Select-Text `
+                'Запуск заблокирован: установлена версия из Microsoft Store (она не изолирует часовой пояс Windows)' `
+                'Launch blocked: the Microsoft Store version is installed (it cannot isolate your Windows timezone)'
+        )
+        Write-Host ''
+        Write-AegisNote (
+            Select-Text `
+                'В Windows приложения из Microsoft Store (MSIX) запускаются через системный активатор и всегда передают реальный часовой пояс ОС. Используйте обычный установщик с https://claude.ai/download либо работайте через пункт [4] «Claude Web (Aegis Browser)».' `
+                'On Windows, Microsoft Store (MSIX) apps activate via the OS broker and always expose the real system timezone. Install the standard version from https://claude.ai/download or use option [4] "Claude Web (Aegis Browser)".'
+        ) 'warn' 'warn'
+        if (Test-InteractiveConsole -and -not $LaunchDesktop) {
+            $rmNow = Read-AegisConfirm `
+                -PromptRu 'Удалить версию Claude из Microsoft Store прямо сейчас?' `
+                -PromptEn 'Uninstall the Microsoft Store version of Claude right now?' `
+                -DefaultYes $true
+            if ($rmNow) {
+                $rmOut = Remove-AegisMsixClaudePackages
+                if ($rmOut.Ok) {
+                    Write-Host ''
+                    Write-AegisBadge -Status 'ok' -Label 'Microsoft Store' -Detail (
+                        Select-Text 'Пакет Microsoft Store удалён. Скачайте обычную версию с https://claude.ai/download и повторите [2].' 'Microsoft Store package removed. Download the standard version from https://claude.ai/download and re-run [2].'
+                    )
+                    $deskAfter = Find-AegisClaudeDesktop
+                    if (-not $deskAfter.Installed) { return 78 }
+                } else {
+                    Write-AegisBadge -Status 'err' -Label 'Microsoft Store' -Detail $rmOut.Error
+                    return 78
+                }
+            } else {
+                return 78
+            }
+        } else {
+            return 78
+        }
+    }
+
     Write-AegisStep (Select-Text 'Проверка прокси, региона выхода и отсутствия утечек IPv6…' 'Checking proxy, exit country, and IPv6 leak safety…')
     $res = Start-AegisProtectedDesktop
     if ($res.Ok) {

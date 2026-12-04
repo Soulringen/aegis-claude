@@ -33,6 +33,7 @@
 2. Дважды щёлкните **`Aegis-Claude.bat`** — откроется интерактивное меню (стрелки `↑/↓`, клавиши `1`–`6`, смена языка `RU/EN` — клавиша `L`).
    - *Если появилось окно SmartScreen («Система Windows защитила ваш компьютер»): нажмите **«Подробнее» → «Выполнить в любом случае»**.*
    - Для быстрого классического сброса только локальных ID без меню в папке оставлен **`Reset-ClaudeIdentity.bat`**.
+   - **Важно для Claude Desktop на Windows:** используйте только обычный установщик с **`https://claude.ai/download`**. Версия из **Microsoft Store (`MSIX`)** запускается через системный активатор Windows, не изолирует часовой пояс ОС и автоматически блокируется защитой Aegis (пункт `[2]` позволяет удалить пакет Store в одно нажатие).
 
 #### 🍎 macOS (Apple Silicon M1–M4 и Intel)
 Работает на штатных утилитах любой macOS (Bash 3.2 + встроенные JXA и Perl) — **устанавливать Xcode Command Line Tools или Python не требуется**.
@@ -55,7 +56,7 @@
 | --- | --- |
 | **`[1]` Диагностика сети и утечек** | Бесключевая проверка доступности `api.anthropic.com` (0 токенов), сравнение системного и прямого маршрутов прокси, двухфакторная сверка региона (выявляет ошибки раздельной маршрутизации split-routing в Clash / Hiddify / v2rayN), тесты утечек **IPv6**, **UDP/WebRTC (STUN)** и **DNS**, репутация IP/ASN (`ISP` vs `Datacenter`) и `HMAC-SHA256` контроль смены маршрута без записи реального IP-адреса на диск. |
 | **`[2]` Защита среды и ярлыки** | Включает предпусковой **Kill-Switch** и создаёт обёртку `claude` в пользовательском `PATH` (`HKCU\Environment` на Windows; `~/.zshrc` / `~/.bash_profile` / `fish` на macOS) и ярлыки для **Claude Desktop** и **`Claude Web (Aegis Browser)`**: блокирует запуск до отправки токенов, если VPN выключен, сменилась страна, есть утечка IPv6 или IP получил `HTTP 403`; согласует `TZ` и `LANG` со страной прокси, отключает телеметрию CLI, закрывает WebRTC UDP и исправляет TLS/MCP-настройки. |
-| **`[3]` Запуск Claude Desktop под защитой** | Проверяет прокси и отсутствие утечек перед стартом и открывает `Claude.exe` / `Claude.app` с изолированным часовым поясом, локалью и политикой Chromium `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`. |
+| **`[3]` Запуск Claude Desktop под защитой** | Проверяет прокси и отсутствие утечек перед стартом и открывает стандартный `Claude.exe` (`claude.ai/download`) / `Claude.app` с изолированным часовым поясом, локалью и политикой Chromium `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` (версия из Microsoft Store на Windows блокируется). |
 | **`[4]` Изолированный браузер для Claude (`claude.ai`)** | Проверяет прокси перед стартом и открывает отдельное изолированное окно Chrome / Brave / Edge с чистым профилем (без cookies и `ajs_anonymous_id` основного браузера, с `TZ` региона VPN и защитой WebRTC). Предназначено для авторизации OAuth и работы на `claude.ai`. |
 | **`[5]` Сброс локальных ID Claude** | Удаляет `machineID`, `userID`, `ant-did`, реестр `pk1:*`, соли телеметрии, `config.json.journal`, cookies приложения **и профиль браузера Aegis** (не затрагивая ваш основной браузер). **Все чаты, сессии, MCP-серверы и `MEMORY.md` сохраняются.** |
 | **`[6]` Восстановление (Restore)** | Восстанавливает исходный `PATH` / `.zshrc` и файлы конфигураций из транзакционной резервной копии с проверкой `SHA-256`. |
@@ -102,6 +103,7 @@ Resetting local `machineID` and `ant-did` is not enough if your VPN leaks your h
 1. Click **[Download ZIP](https://github.com/Soulringen/aegis-claude/archive/refs/heads/main.zip)** and **extract** the folder.
 2. Double-click **`Aegis-Claude.bat`** to open the interactive TUI (`↑/↓` arrows, `1`–`6` hotkeys, press `L` to switch `RU/EN`).
    - **`Reset-ClaudeIdentity.bat`** is also included for standalone one-step ID resets.
+   - **Important for Claude Desktop on Windows:** install only the standard app from **`https://claude.ai/download`**. The **Microsoft Store (`MSIX`)** version activates via the Windows OS broker, bypasses process timezone isolation, and is blocked by Aegis (option `[2]` offers 1-key removal of the Store package).
 
 #### 🍎 macOS (Apple Silicon & Intel)
 Runs out-of-the-box on stock macOS (Bash 3.2 + built-in JXA & Perl) — **never triggers the Xcode Command Line Tools install popup**.
@@ -122,7 +124,7 @@ Runs out-of-the-box on stock macOS (Bash 3.2 + built-in JXA & Perl) — **never 
 | --- | --- |
 | **`[1]` Network & Leak Diagnostic** | Keyless `api.anthropic.com` route check (0 tokens spent), `System` vs `Direct` proxy comparison, split-routing detection, **IPv6**, raw **RFC 5389 UDP STUN (WebRTC)**, and **DNS** leak probes, IP/ASN reputation (`ISP` vs `Datacenter`), and `HMAC-SHA256` egress stability (raw IP is never stored on disk). |
 | **`[2]` Runtime Guard & Shortcuts** | Enables a pre-flight **Kill-Switch** and installs a process-scoped `claude` wrapper (`HKCU\Environment` on Windows; `~/.zshrc` / `~/.bash_profile` / `fish` on macOS) plus Desktop shortcuts for **Claude Desktop** and **`Claude Web (Aegis Browser)`** — blocking launch before any token leaves your machine if the VPN is off, exit country changed, IPv6 leaks, or the IP returns `HTTP 403`, while matching `TZ`/`LANG`, disabling CLI telemetry, blocking WebRTC UDP, and healing TLS/MCP configs. |
-| **`[3]` Protected Claude Desktop Launch** | Verifies proxy & leak safety before launch and starts `Claude.exe` / `Claude.app` with isolated `TZ`/`LANG` and `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`. |
+| **`[3]` Protected Claude Desktop Launch** | Verifies proxy & leak safety before launch and starts standard `Claude.exe` (`claude.ai/download`) / `Claude.app` with isolated `TZ`/`LANG` and `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` (Microsoft Store MSIX installs on Windows are blocked). |
 | **`[4]` Clean Browser for Claude (`claude.ai`)** | Verifies proxy safety before launch and opens an isolated Chrome / Brave / Edge window with its own sterile profile (zero cookie or `ajs_anonymous_id` crossover from your personal browser, plus VPN `TZ` & WebRTC guard). |
 | **`[5]` Reset Local Claude IDs** | Wipes `machineID`, `userID`, `ant-did`, `pk1:*` registry, telemetry salts, `config.json.journal`, app cookies, **and the isolated Aegis browser profile** (leaving your personal browser untouched!). **Local chats, sessions, MCP servers, and `MEMORY.md` stay untouched.** |
 | **`[6]` Transactional Restore** | Rolls back user `PATH` / shell profile and config files verified by a `SHA-256` backup manifest. |

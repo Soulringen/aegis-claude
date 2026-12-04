@@ -78,65 +78,88 @@ function Find-AegisCliTargets {
     return @($found.ToArray())
 }
 
+function Get-AegisMsixClaudePackages {
+    try {
+        return @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*Claude*' -or $_.Publisher -like '*Anthropic*' })
+    } catch {
+        return @()
+    }
+}
+
+function Remove-AegisMsixClaudePackages {
+    $pkgs = @(Get-AegisMsixClaudePackages)
+    if ($pkgs.Count -eq 0) {
+        return [PSCustomObject]@{ Ok = $true; Removed = 0; Error = '' }
+    }
+    $removed = 0
+    try {
+        Get-Process -Name 'Claude', 'claude' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        foreach ($pk in $pkgs) {
+            Remove-AppxPackage -Package $pk.PackageFullName -ErrorAction Stop
+            $removed++
+        }
+        $left = @(Get-AegisMsixClaudePackages)
+        return [PSCustomObject]@{ Ok = ($left.Count -eq 0); Removed = $removed; Error = '' }
+    } catch {
+        return [PSCustomObject]@{ Ok = $false; Removed = $removed; Error = $_.Exception.Message }
+    }
+}
+
 function Find-AegisClaudeDesktop {
-    # 1. Standard Squirrel install (%LOCALAPPDATA%\AnthropicClaude)
+    # 1. Check standard Squirrel install (%LOCALAPPDATA%\AnthropicClaude)
+    $squirrelKind = 'none'
+    $squirrelExe = ''
     $squirrelRoot = Join-Path $env:LOCALAPPDATA 'AnthropicClaude'
     $squirrelStub = Join-Path $squirrelRoot 'claude.exe'
     if ((Test-Path -LiteralPath $squirrelStub -PathType Leaf) -and -not (Test-AegisReparsePoint -Path $squirrelStub)) {
-        return [PSCustomObject]@{
-            Installed = $true
-            Kind      = 'squirrel'
-            ExePath   = $squirrelStub
-            AppUserId = ''
-        }
-    }
-    if (Test-Path -LiteralPath $squirrelRoot -PathType Container) {
+        $squirrelKind = 'squirrel'
+        $squirrelExe = $squirrelStub
+    } elseif (Test-Path -LiteralPath $squirrelRoot -PathType Container) {
         $appDirs = @(Get-ChildItem -LiteralPath $squirrelRoot -Directory -Filter 'app-*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
         foreach ($d in $appDirs) {
             $cand = Join-Path $d.FullName 'claude.exe'
             if ((Test-Path -LiteralPath $cand -PathType Leaf) -and -not (Test-AegisReparsePoint -Path $cand)) {
-                return [PSCustomObject]@{
-                    Installed = $true
-                    Kind      = 'squirrel_app'
-                    ExePath   = $cand
-                    AppUserId = ''
-                }
+                $squirrelKind = 'squirrel_app'
+                $squirrelExe = $cand
+                break
             }
         }
     }
 
-    # 2. Microsoft Store (MSIX) install
-    try {
-        $pkg = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*Claude*' -or $_.Publisher -like '*Anthropic*' } | Select-Object -First 1)
-        if ($pkg.Count -gt 0) {
-            $pfn = [string]$pkg[0].PackageFamilyName
-            $installLoc = [string]$pkg[0].InstallLocation
-            $msixExe = if (-not [string]::IsNullOrWhiteSpace($installLoc)) { Join-Path $installLoc 'app\Claude.exe' } else { '' }
-            if (-not [string]::IsNullOrWhiteSpace($msixExe) -and (Test-Path -LiteralPath $msixExe -PathType Leaf)) {
-                return [PSCustomObject]@{
-                    Installed = $true
-                    Kind      = 'msix_exe'
-                    ExePath   = $msixExe
-                    AppUserId = "${pfn}!App"
-                }
-            }
-            if (-not [string]::IsNullOrWhiteSpace($pfn)) {
-                return [PSCustomObject]@{
-                    Installed = $true
-                    Kind      = 'msix_shell'
-                    ExePath   = ''
-                    AppUserId = "${pfn}!App"
-                }
-            }
+    # 2. Detect forbidden Microsoft Store (MSIX) install — AppX activation bypasses TZ/WebRTC flags and hijacks claude:// OAuth
+    $msixPkgs = @(Get-AegisMsixClaudePackages)
+    if ($msixPkgs.Count -gt 0) {
+        return [PSCustomObject]@{
+            Installed       = $false
+            BlockedStore    = $true
+            SquirrelPresent = (-not [string]::IsNullOrWhiteSpace($squirrelExe))
+            Kind            = 'msix_blocked'
+            ExePath         = ''
+            AppUserId       = ''
+            MsixPackageName = [string]$msixPkgs[0].PackageFullName
         }
-    } catch {
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($squirrelExe)) {
+        return [PSCustomObject]@{
+            Installed       = $true
+            BlockedStore    = $false
+            SquirrelPresent = $true
+            Kind            = $squirrelKind
+            ExePath         = $squirrelExe
+            AppUserId       = ''
+            MsixPackageName = ''
+        }
     }
 
     return [PSCustomObject]@{
-        Installed = $false
-        Kind      = 'none'
-        ExePath   = ''
-        AppUserId = ''
+        Installed       = $false
+        BlockedStore    = $false
+        SquirrelPresent = $false
+        Kind            = 'none'
+        ExePath         = ''
+        AppUserId       = ''
+        MsixPackageName = ''
     }
 }
 
@@ -372,13 +395,8 @@ function New-AegisDesktopLauncherContent {
         }
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($DesktopInfo.ExePath)) {
-        $rawCmd = '"{0}" {1}' -f $DesktopInfo.ExePath, $chromiumFlags
-        [void]$lines.Add(('cmd = "{0}"' -f (Escape-VbsString $rawCmd)))
-    } elseif (-not [string]::IsNullOrWhiteSpace($DesktopInfo.AppUserId)) {
-        $rawCmd = 'explorer.exe "shell:AppsFolder\{0}"' -f $DesktopInfo.AppUserId
-        [void]$lines.Add(('cmd = "{0}"' -f (Escape-VbsString $rawCmd)))
-    }
+    $rawCmd = '"{0}" {1}' -f $DesktopInfo.ExePath, $chromiumFlags
+    [void]$lines.Add(('cmd = "{0}"' -f (Escape-VbsString $rawCmd)))
     # WindowStyle 1 = SW_SHOWNORMAL (activates visible window in foreground, zero console flash)
     [void]$lines.Add('sh.Run cmd, 1, False')
     return (($lines -join "`r`n") + "`r`n")
@@ -595,7 +613,18 @@ function Install-AegisRuntimeProfile {
     $desktopInfo = Find-AegisClaudeDesktop
     $desktopLauncherPath = ''
     $shortcutCreated = ''
-    if ($desktopInfo.Installed) {
+    if ($desktopInfo.BlockedStore) {
+        $staleVbs = Join-Path $runtimeDir 'Launch-ClaudeDesktop.vbs'
+        if (Test-Path -LiteralPath $staleVbs -PathType Leaf) {
+            if ($null -ne $BackupSession) { [void](Backup-AegisFile -Session $BackupSession -Path $staleVbs) }
+            Remove-Item -LiteralPath $staleVbs -Force -ErrorAction SilentlyContinue
+        }
+        $desktopFolder = [Environment]::GetFolderPath('Desktop')
+        $staleLnk = if (-not [string]::IsNullOrWhiteSpace($desktopFolder)) { Join-Path $desktopFolder 'Claude (Aegis Protected).lnk' } else { '' }
+        if (-not [string]::IsNullOrWhiteSpace($staleLnk) -and (Test-Path -LiteralPath $staleLnk -PathType Leaf)) {
+            Remove-Item -LiteralPath $staleLnk -Force -ErrorAction SilentlyContinue
+        }
+    } elseif ($desktopInfo.Installed) {
         $desktopLauncherPath = Join-Path $runtimeDir 'Launch-ClaudeDesktop.vbs'
         if ($null -ne $BackupSession) {
             [void](Backup-AegisFile -Session $BackupSession -Path $desktopLauncherPath)
@@ -708,13 +737,19 @@ function Install-AegisRuntimeProfile {
 
 function Start-AegisProtectedDesktop {
     $desktopInfo = Find-AegisClaudeDesktop
+    if ($desktopInfo.BlockedStore) {
+        $msg = Select-Text `
+            'Версия Claude Desktop из Microsoft Store заблокирована защитой Aegis: в Windows она не изолирует системный часовой пояс. Удалите пакет Microsoft Store и скачайте обычный установщик с https://claude.ai/download' `
+            'The Microsoft Store version of Claude Desktop is blocked by Aegis: on Windows it cannot isolate your OS timezone. Uninstall the Store package and download the standard installer from https://claude.ai/download'
+        return [PSCustomObject]@{ Ok = $false; Mode = 'msix_blocked'; Blocked = $true; MsixBlocked = $true; Message = $msg; Path = '' }
+    }
     if (-not $desktopInfo.Installed) {
-        return [PSCustomObject]@{ Ok = $false; Mode = 'not_installed'; Blocked = $false; Message = ''; Path = '' }
+        return [PSCustomObject]@{ Ok = $false; Mode = 'not_installed'; Blocked = $false; MsixBlocked = $false; Message = ''; Path = '' }
     }
 
     $pf = Invoke-AegisLaunchPreflight -Mode 'cli' -App 'Claude Desktop'
     if (-not $pf.Allowed) {
-        return [PSCustomObject]@{ Ok = $false; Mode = 'blocked'; Blocked = $true; Message = $pf.Message; Path = '' }
+        return [PSCustomObject]@{ Ok = $false; Mode = 'blocked'; Blocked = $true; MsixBlocked = $false; Message = $pf.Message; Path = '' }
     }
 
     $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
@@ -763,13 +798,8 @@ function Start-AegisProtectedDesktop {
     if ($polNow -eq 'system' -and $sysProxyNow.Configured -and -not [string]::IsNullOrWhiteSpace($sysProxyNow.Https)) {
         $flags = "$flags --proxy-server=`"$($sysProxyNow.Https)`" --proxy-bypass-list=`"127.0.0.1;localhost;::1`""
     }
-    if (-not [string]::IsNullOrWhiteSpace($desktopInfo.ExePath)) {
-        $psi.FileName = $desktopInfo.ExePath
-        $psi.Arguments = $flags
-    } else {
-        $psi.FileName = 'explorer.exe'
-        $psi.Arguments = "`"shell:AppsFolder\$($desktopInfo.AppUserId)`""
-    }
+    $psi.FileName = $desktopInfo.ExePath
+    $psi.Arguments = $flags
     $psi.UseShellExecute = $false
     $psi.EnvironmentVariables['TZ'] = $tzNow
     $psi.EnvironmentVariables['LANG'] = $locNow
