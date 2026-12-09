@@ -248,25 +248,40 @@ function Show-AegisLocalAudit {
     Write-AegisSection (Select-Text 'Локальная среда, прокси и настройки Claude' 'Local environment, proxy & Claude settings')
 
     $rt = Get-AegisRuntimeProfileStatus
-    if ($rt.Active -and $rt.PathIntegrated -and $rt.PreflightGuard) {
-        $countryInfo = if (-not [string]::IsNullOrWhiteSpace($rt.ObservedCountry)) { " · $($rt.ObservedCountry)" } else { '' }
-        Write-AegisBadge -Status 'ok' -Label 'Runtime Profile (CLI)' -Detail (
-            Select-Text "Включён · Kill-Switch$countryInfo · TZ=$($rt.Timezone) · $($rt.Locale) · маршрут $(Format-AegisRouteName $rt.NetworkPolicy)" "On · Kill-Switch$countryInfo · TZ=$($rt.Timezone) · $($rt.Locale) · route $(Format-AegisRouteName $rt.NetworkPolicy)"
-        )
-    } elseif ($rt.Active -and $rt.PathIntegrated) {
+    $cliNow = @(Find-AegisCliTargets -Names @('claude'))
+    $hasCli = ($cliNow.Count -gt 0 -or $rt.Targets.Count -gt 0)
+    $rtAuditLabel = if ($hasCli) { 'Runtime Profile (CLI)' } else { 'Runtime Profile' }
+    $countryInfo = if (-not [string]::IsNullOrWhiteSpace($rt.ObservedCountry)) { " · $($rt.ObservedCountry)" } else { '' }
+
+    if (-not $rt.Active) {
+        Write-AegisBadge -Status 'muted' -Label $rtAuditLabel -Detail (Select-Text 'Не включён — выберите пункт [2]' 'Off — choose option [2]')
+    } elseif ($cliNow.Count -gt 0 -and $rt.Targets.Count -eq 0) {
         Write-AegisBadge -Status 'warn' -Label 'Runtime Profile (CLI)' -Detail (
-            Select-Text "Включён без Kill-Switch — повторите пункт [2], чтобы блокировать запуск без VPN" "Active without Kill-Switch — re-run option [2] to block launches when VPN is off"
+            Select-Text 'Обнаружен Claude Code CLI без обёртки — повторите пункт [2]' 'Claude Code CLI found without wrapper — re-run option [2]'
         )
         Add-AegisAdvice `
-            -ProblemRu 'Профиль защиты создан в старой версии без Kill-Switch' -ProblemEn 'Runtime Profile was created without the pre-flight Kill-Switch' `
-            -ActionRu 'Повторите пункт [2], чтобы добавить проверку прокси перед запуском Claude' -ActionEn 'Re-run option [2] to enable pre-launch proxy verification'
-    } elseif ($rt.Active) {
+            -ProblemRu 'Консольный Claude Code был установлен после включения защиты' -ProblemEn 'Claude Code CLI was installed after Runtime Guard was enabled' `
+            -ActionRu 'Повторите пункт [2], чтобы добавить обёртку claude в PATH' -ActionEn 'Re-run option [2] to wrap claude in your user PATH'
+    } elseif ($hasCli -and -not $rt.PathIntegrated) {
         Write-AegisBadge -Status 'warn' -Label 'Runtime Profile (CLI)' -Detail (Select-Text 'Создан, но не активен в PATH пользователя' 'Created, but not active in the user PATH')
         Add-AegisAdvice `
             -ProblemRu 'Runtime Profile создан, но не активен в PATH' -ProblemEn 'Runtime Profile exists but is not active in PATH' `
             -ActionRu 'Перезапустите терминал; если не помогло — повторите пункт [2]' -ActionEn 'Restart the terminal; if it persists, re-run option [2]'
+    } elseif (-not $rt.PreflightGuard) {
+        Write-AegisBadge -Status 'warn' -Label $rtAuditLabel -Detail (
+            Select-Text 'Включён без Kill-Switch — повторите пункт [2], чтобы блокировать запуск без VPN' 'Active without Kill-Switch — re-run option [2] to block launches when VPN is off'
+        )
+        Add-AegisAdvice `
+            -ProblemRu 'Профиль защиты создан в старой версии без Kill-Switch' -ProblemEn 'Runtime Profile was created without the pre-flight Kill-Switch' `
+            -ActionRu 'Повторите пункт [2], чтобы добавить проверку прокси перед запуском Claude' -ActionEn 'Re-run option [2] to enable pre-launch proxy verification'
+    } elseif ($hasCli) {
+        Write-AegisBadge -Status 'ok' -Label 'Runtime Profile (CLI)' -Detail (
+            Select-Text "Включён · Kill-Switch$countryInfo · TZ=$($rt.Timezone) · $($rt.Locale) · маршрут $(Format-AegisRouteName $rt.NetworkPolicy)" "On · Kill-Switch$countryInfo · TZ=$($rt.Timezone) · $($rt.Locale) · route $(Format-AegisRouteName $rt.NetworkPolicy)"
+        )
     } else {
-        Write-AegisBadge -Status 'muted' -Label 'Runtime Profile (CLI)' -Detail (Select-Text 'Не включён — выберите пункт [2]' 'Off — choose option [2]')
+        Write-AegisBadge -Status 'ok' -Label 'Runtime Profile' -Detail (
+            Select-Text "Включён для Desktop и браузера · Kill-Switch$countryInfo · TZ=$($rt.Timezone) · маршрут $(Format-AegisRouteName $rt.NetworkPolicy) (CLI не установлен)" "On for Desktop & browser · Kill-Switch$countryInfo · TZ=$($rt.Timezone) · route $(Format-AegisRouteName $rt.NetworkPolicy) (CLI not installed)"
+        )
     }
 
     $desk = Find-AegisClaudeDesktop
@@ -405,21 +420,31 @@ function Render-AegisDashboard {
     }
 
     $rtLabel = Select-Text 'Защита Runtime' 'Runtime Guard'
-    if ($rt.Active -and $rt.PathIntegrated -and $rt.PreflightGuard) {
-        $lockSuffix = if (-not [string]::IsNullOrWhiteSpace($rt.ObservedCountry)) { " · $($rt.ObservedCountry)" } else { '' }
-        Write-AegisBadge -Status 'active' -Label $rtLabel -Detail (
-            Select-Text "Включена (Kill-Switch$lockSuffix · TZ=$($rt.Timezone) · $(Format-AegisRouteName $rt.NetworkPolicy))" "On (Kill-Switch$lockSuffix · TZ=$($rt.Timezone) · $(Format-AegisRouteName $rt.NetworkPolicy))"
-        )
-    } elseif ($rt.Active -and $rt.PathIntegrated) {
+    $cliDash = @(Find-AegisCliTargets -Names @('claude'))
+    $hasCliDash = ($cliDash.Count -gt 0 -or $rt.Targets.Count -gt 0)
+    $lockSuffix = if (-not [string]::IsNullOrWhiteSpace($rt.ObservedCountry)) { " · $($rt.ObservedCountry)" } else { '' }
+    if (-not $rt.Active) {
+        Write-AegisBadge -Status 'muted' -Label $rtLabel -Detail (Select-Text 'Выключена — выберите [2]' 'Off — choose [2]')
+    } elseif ($cliDash.Count -gt 0 -and $rt.Targets.Count -eq 0) {
         Write-AegisBadge -Status 'warn' -Label $rtLabel -Detail (
-            Select-Text 'Нужно обновление [2] для включения Kill-Switch' 'Re-run [2] to enable Kill-Switch'
+            Select-Text 'Найден Claude Code CLI — повторите [2] для защиты терминала' 'Claude Code CLI detected — re-run [2] to protect the terminal'
         )
-    } elseif ($rt.Active) {
+    } elseif ($hasCliDash -and -not $rt.PathIntegrated) {
         Write-AegisBadge -Status 'warn' -Label $rtLabel -Detail (
             Select-Text 'Не активна в PATH — перезапустите терминал или повторите [2]' 'Not active in PATH — restart the terminal or re-run [2]'
         )
+    } elseif (-not $rt.PreflightGuard) {
+        Write-AegisBadge -Status 'warn' -Label $rtLabel -Detail (
+            Select-Text 'Нужно обновление [2] для включения Kill-Switch' 'Re-run [2] to enable Kill-Switch'
+        )
+    } elseif ($hasCliDash) {
+        Write-AegisBadge -Status 'ok' -Label $rtLabel -Detail (
+            Select-Text "Включена (Kill-Switch$lockSuffix · TZ=$($rt.Timezone) · $(Format-AegisRouteName $rt.NetworkPolicy))" "On (Kill-Switch$lockSuffix · TZ=$($rt.Timezone) · $(Format-AegisRouteName $rt.NetworkPolicy))"
+        )
     } else {
-        Write-AegisBadge -Status 'muted' -Label $rtLabel -Detail (Select-Text 'Выключена — выберите [2]' 'Off — choose [2]')
+        Write-AegisBadge -Status 'ok' -Label $rtLabel -Detail (
+            Select-Text "Включена · Desktop / браузер (Kill-Switch$lockSuffix · TZ=$($rt.Timezone) · $(Format-AegisRouteName $rt.NetworkPolicy))" "On · Desktop / browser (Kill-Switch$lockSuffix · TZ=$($rt.Timezone) · $(Format-AegisRouteName $rt.NetworkPolicy))"
+        )
     }
 
     $deskDash = Find-AegisClaudeDesktop

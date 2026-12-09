@@ -334,26 +334,35 @@ render_local_audit() {
   [ -f "$RUNTIME_DIR/profile.json" ] && has_profile=1
 
   if [ "$has_profile" -eq 1 ]; then
-    local ptz ppol pcc det has_pf=0
+    local ptz ppol pcc det has_pf=0 rt_lbl="Runtime Profile (CLI)"
+    [ -z "$real_cli" ] && [ ! -x "$RUNTIME_BIN/claude" ] && rt_lbl="Runtime Profile"
     ptz="$(profile_field timezone)"
     ppol="$(profile_field network_policy)"
     pcc="$(profile_field observed_country)"
     [ -x "$RUNTIME_DIR/preflight.sh" ] && grep -Fq '"preflight_guard": true' "$RUNTIME_DIR/profile.json" 2>/dev/null && has_pf=1
     if [ "$has_pf" -eq 1 ]; then
-      det="$(join_dot "$(tr_text "Включён" "On")" "Kill-Switch${pcc:+ ($pcc)}" "TZ=${ptz:-UTC}" "$(tr_text "маршрут" "route") $(upper "${ppol:-direct}")" "${claude_ver:+Claude v$claude_ver}" "$(tr_text "процессов" "processes"): $running_cnt")"
+      if [ "$rt_lbl" = "Runtime Profile" ]; then
+        det="$(join_dot "$(tr_text "Включён для Desktop и браузера" "On for Desktop & browser")" "Kill-Switch${pcc:+ ($pcc)}" "TZ=${ptz:-UTC}" "$(tr_text "маршрут" "route") $(upper "${ppol:-direct}")")"
+      else
+        det="$(join_dot "$(tr_text "Включён" "On")" "Kill-Switch${pcc:+ ($pcc)}" "TZ=${ptz:-UTC}" "$(tr_text "маршрут" "route") $(upper "${ppol:-direct}")" "${claude_ver:+Claude v$claude_ver}" "$(tr_text "процессов" "processes"): $running_cnt")"
+      fi
     else
       det="$(join_dot "$(tr_text "Включён без Kill-Switch" "Active without Kill-Switch")" "TZ=${ptz:-UTC}" "$(tr_text "маршрут" "route") $(upper "${ppol:-direct}")")"
     fi
-    if [ -x "$RUNTIME_BIN/claude" ] && ! runtime_bin_in_path; then
+    if [ -n "$real_cli" ] && [ ! -x "$RUNTIME_BIN/claude" ]; then
+      ui_badge warn "Runtime Profile (CLI)" "$det · $(tr_text "CLI установлен после настройки — повторите [2]" "CLI installed after setup — re-run [2]")"
+      ui_advice_tr "Консольный Claude Code не обёрнут защитой" "Claude Code CLI is not wrapped yet" \
+        "Повторите пункт [2], чтобы защитить вызовы claude в терминале" "Re-run option [2] to protect claude in Terminal"
+    elif [ -x "$RUNTIME_BIN/claude" ] && ! runtime_bin_in_path; then
       ui_badge warn "Runtime Profile (CLI)" "$det · $(tr_text "не активен в PATH этого терминала" "not active in this terminal's PATH")"
       ui_advice_tr "Runtime Profile создан, но не активен в PATH" "Runtime Profile exists but is not active in PATH" \
         "Перезапустите терминал; если не помогло — повторите пункт [2]" "Restart the terminal; if it persists, re-run option [2]"
     elif [ "$has_pf" -ne 1 ]; then
-      ui_badge warn "Runtime Profile (CLI)" "$det"
+      ui_badge warn "$rt_lbl" "$det"
       ui_advice_tr "Профиль защиты создан без предпускового Kill-Switch" "Runtime Profile was created without the pre-flight Kill-Switch" \
         "Повторите пункт [2], чтобы блокировать запуск Claude без прокси" "Re-run option [2] to block Claude launches when VPN is off"
     else
-      ui_badge ok "Runtime Profile (CLI)" "$det"
+      ui_badge ok "$rt_lbl" "$det"
     fi
   else
     local cli_disp=""
@@ -820,7 +829,7 @@ dash_render() {
   # 3. Runtime Guard
   lbl="$(tr_text "Защита Runtime" "Runtime Guard")"
   if [ "$DASH_GUARD" -eq 1 ] && [ "$DASH_GUARD_PF" -eq 1 ]; then
-    ui_badge active "$lbl" "$(tr_text "Включена" "On") (Kill-Switch${DASH_GUARD_CC:+ · $DASH_GUARD_CC} · TZ=${DASH_GUARD_TZ:-UTC} · $(upper "${DASH_GUARD_ROUTE:-direct}"))"
+    ui_badge ok "$lbl" "$(tr_text "Включена" "On") (Kill-Switch${DASH_GUARD_CC:+ · $DASH_GUARD_CC} · TZ=${DASH_GUARD_TZ:-UTC} · $(upper "${DASH_GUARD_ROUTE:-direct}"))"
   elif [ "$DASH_GUARD" -eq 1 ]; then
     ui_badge warn "$lbl" "$(tr_text "Нужно обновление [2] для включения Kill-Switch" "Re-run [2] to enable Kill-Switch")"
   else
