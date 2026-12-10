@@ -575,7 +575,12 @@ do_repair() {
   if [ "$do_desk_sc" -eq 1 ] && [ -f "$HOME_DIR/Desktop/Claude (Aegis Protected).command" ]; then
     ui_badge ok "$(tr_text "Ярлык Desktop" "Desktop shortcut")" "$HOME_DIR/Desktop/Claude (Aegis Protected).command"
   fi
-  [ "$do_br_sc" -eq 1 ] && ui_badge ok "$(tr_text "Ярлык браузера" "Browser shortcut")" "$HOME_DIR/Desktop/Claude Web (Aegis Browser).command"
+  if [ "$do_br_sc" -eq 1 ]; then
+    local br_lt br_pl
+    br_lt="$(resolve_browser_lang_profile "$NET_COUNTRY" "$NET_TZ")"
+    br_pl="${br_lt%%|*}"
+    ui_badge ok "$(tr_text "Ярлык браузера" "Browser shortcut")" "$HOME_DIR/Desktop/Claude Web (Aegis Browser).command (TZ=$NET_TZ, $br_pl)"
+  fi
   [ "$fixed_cnt" -gt 0 ] && ui_badge ok "$(tr_text "Исправлены настройки" "Configs healed")" "$(tr_text "Обновлено файлов: $fixed_cnt" "$fixed_cnt file(s) updated")"
   return 0
 }
@@ -626,32 +631,58 @@ launch_protected_browser_macos() {
   fi
 
   ensure_macos_preflight_script
+  ensure_macos_browser_guard_script
   printf '  %s…%s %s\n' "$C_MUTED" "$C_RESET" "$(tr_text "Проверка прокси, региона выхода и отсутствия утечек IPv6…" "Checking proxy, exit country, and IPv6 leak safety…")"
   if ! "$RUNTIME_DIR/preflight.sh" cli "Claude Web"; then
     ui_badge err "Kill-Switch" "$(tr_text "Запуск браузера остановлен для защиты от утечки IP" "Browser launch stopped to prevent an IP leak")"
     return 78
   fi
 
-  detect_system_proxy
   local br_name="${br_spec%%|*}"
   local br_bin="${br_spec#*|}"
-  local ptz ploc ppol
+  local ptz pcc tz_lbl lang_lbl
   ptz="$(profile_field timezone)"
-  ploc="$(profile_field locale)"
-  ppol="$(profile_field network_policy)"
-  [ -z "$ptz" ] && ptz="UTC"
-  [ -z "$ploc" ] && ploc="en_US.UTF-8"
-  if [ "$ppol" != "system" ] && [ "$ppol" != "direct" ]; then
-    if [ "$SYS_PROXY_CFG" -eq 1 ]; then ppol="system"; else ppol="direct"; fi
+  pcc="$(profile_field observed_country)"
+
+  # Auto-upgrade Launch-ClaudeBrowser.command (and Desktop shortcut if present) to v2 BrowserGuard
+  local br_launcher="$RUNTIME_DIR/Launch-ClaudeBrowser.command"
+  if [ ! -f "$br_launcher" ] || ! grep -Fq "aegis-browser-launcher-v2" "$br_launcher" 2>/dev/null; then
+    local q_pf q_bg q_br_bin q_prof_dir
+    q_pf="$(sq_escape "$RUNTIME_DIR/preflight.sh")"
+    q_bg="$(sq_escape "$RUNTIME_DIR/browser-guard.sh")"
+    q_br_bin="$(sq_escape "$br_bin")"
+    q_prof_dir="$(sq_escape "$AEGIS_HOME/browser-profile")"
+    {
+      printf '#!/bin/sh\n'
+      printf '# aegis-browser-launcher-v2\n'
+      printf '# aegis-preflight-guard-v1\n'
+      printf "if [ ! -x '%s' ] || [ ! -x '%s' ]; then\n" "$q_pf" "$q_bg"
+      printf "  echo '[ERROR] Aegis runtime guard files missing. Re-run Aegis Claude [2].' >&2\n"
+      printf '  exit 78\n'
+      printf 'fi\n'
+      printf "'%s' gui 'Claude Web' || exit \$?\n" "$q_pf"
+      printf 'TARGET_URL="${1:-https://claude.ai}"\n'
+      printf "exec '%s' '%s' '%s' \"\$TARGET_URL\"\n" "$q_bg" "$q_br_bin" "$q_prof_dir"
+    } | write_atomic "$br_launcher"
+    chmod 0755 "$br_launcher"
+    if [ -f "$HOME_DIR/Desktop/Claude Web (Aegis Browser).command" ]; then
+      cp -f "$br_launcher" "$HOME_DIR/Desktop/Claude Web (Aegis Browser).command" 2>/dev/null && chmod 0755 "$HOME_DIR/Desktop/Claude Web (Aegis Browser).command" || true
+    fi
+  fi
+
+  if [ -f "$RUNTIME_DIR/profile.json" ] && [ -n "$ptz" ]; then
+    local l_tup
+    l_tup="$(resolve_browser_lang_profile "$pcc" "$ptz")"
+    tz_lbl="$ptz"
+    lang_lbl="${l_tup%%|*}"
+  else
+    tz_lbl="auto (GeoIP)"
+    lang_lbl="auto (GeoIP)"
   fi
 
   mkdir -p "$AEGIS_HOME/browser-profile"
-  if [ "$ppol" = "system" ] && [ "$SYS_PROXY_CFG" -eq 1 ] && [ -n "$SYS_PROXY_HTTPS" ]; then
-    TZ="$ptz" LANG="$ploc" LC_ALL="$ploc" "$br_bin" --user-data-dir="$AEGIS_HOME/browser-profile" --no-first-run --no-default-browser-check --lang=en-US --force-webrtc-ip-handling-policy=disable_non_proxied_udp --enforce-webrtc-ip-permission-check --proxy-server="$SYS_PROXY_HTTPS" --proxy-bypass-list="localhost,127.0.0.1,::1" "$BROWSER_URL" >/dev/null 2>&1 &
-  else
-    TZ="$ptz" LANG="$ploc" LC_ALL="$ploc" "$br_bin" --user-data-dir="$AEGIS_HOME/browser-profile" --no-first-run --no-default-browser-check --lang=en-US --force-webrtc-ip-handling-policy=disable_non_proxied_udp --enforce-webrtc-ip-permission-check "$BROWSER_URL" >/dev/null 2>&1 &
-  fi
-  ui_badge ok "$lbl" "$br_name · $(tr_text "маршрут проверен · отдельные cookies, TZ=$ptz, защита WebRTC UDP" "route verified · separate cookies, TZ=$ptz, WebRTC UDP guard")"
+  "$RUNTIME_DIR/browser-guard.sh" "$br_bin" "$AEGIS_HOME/browser-profile" "$BROWSER_URL"
+  ui_badge ok "$lbl" "$br_name · $(tr_text "маршрут проверен · отдельные cookies · TZ=$tz_lbl · язык $lang_lbl · защита WebRTC UDP" "route verified · separate cookies · TZ=$tz_lbl · lang $lang_lbl · WebRTC UDP guard")"
   ui_note info "$(tr_text "При сбросе идентификаторов [5] профиль этого браузера очищается автоматически; основной браузер не затрагивается." "Reset [5] wipes this profile automatically without touching your main browser.")"
   return 0
 }

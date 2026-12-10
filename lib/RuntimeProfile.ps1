@@ -1,6 +1,13 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version 2.0
 
+if (-not (Get-Command -Name 'Resolve-AegisBrowserLanguageProfile' -ErrorAction SilentlyContinue)) {
+    $bgLib = Join-Path $PSScriptRoot 'BrowserGuard.ps1'
+    if (Test-Path -LiteralPath $bgLib -PathType Leaf) {
+        . $bgLib
+    }
+}
+
 function Test-IsAegisWrapperFile {
     param([string]$FilePath)
     $safe = Test-AegisSafeRegularFile -Path $FilePath -MaxBytes 65536
@@ -606,53 +613,33 @@ function New-AegisBrowserLauncherContent {
         [string]$NetworkPolicy,
         $SysProxy
     )
-    $langFlag = if ($Locale -like 'en_GB*') { 'en-GB' } else { 'en-US' }
-    $preflightPath = Join-Path (Join-Path (Get-AegisHome) 'runtime') 'Preflight.ps1'
+    $runtimeDir = Join-Path (Get-AegisHome) 'runtime'
+    $preflightPath = Join-Path $runtimeDir 'Preflight.ps1'
+    $browserGuardPath = Join-Path $runtimeDir 'BrowserGuard.ps1'
     $lines = New-Object System.Collections.Generic.List[string]
-    [void]$lines.Add("' aegis-browser-launcher-v2")
+    [void]$lines.Add("' aegis-browser-launcher-v3")
     [void]$lines.Add("' aegis-preflight-guard-v1")
     [void]$lines.Add('Option Explicit')
-    [void]$lines.Add('Dim sh, fso, env, profDir, url, cmd, psExe, pfScript, pfCmd, rc')
+    [void]$lines.Add('Dim sh, fso, profDir, url, psExe, pfScript, bgScript, pfCmd, bgCmd, rc')
     [void]$lines.Add('Set sh = CreateObject("WScript.Shell")')
     [void]$lines.Add('Set fso = CreateObject("Scripting.FileSystemObject")')
     [void]$lines.Add('psExe = sh.ExpandEnvironmentStrings("%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe")')
     [void]$lines.Add(('pfScript = "{0}"' -f (Escape-VbsString $preflightPath)))
-    [void]$lines.Add('If Not fso.FileExists(pfScript) Then')
-    [void]$lines.Add('  MsgBox "Aegis Preflight.ps1 missing. Run Aegis Claude -> [2] Runtime Guard.", 16, "Aegis Claude"')
+    [void]$lines.Add(('bgScript = "{0}"' -f (Escape-VbsString $browserGuardPath)))
+    [void]$lines.Add('If Not fso.FileExists(pfScript) Or Not fso.FileExists(bgScript) Then')
+    [void]$lines.Add('  MsgBox "Aegis runtime guard files missing. Run Aegis Claude -> [2] Runtime Guard.", 16, "Aegis Claude"')
     [void]$lines.Add('  WScript.Quit 78')
     [void]$lines.Add('End If')
     [void]$lines.Add('pfCmd = """" & psExe & """ -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & pfScript & """ -Mode gui -App ""Claude Web"""')
     [void]$lines.Add('rc = sh.Run(pfCmd, 0, True)')
     [void]$lines.Add('If rc <> 0 Then WScript.Quit rc')
-    [void]$lines.Add('Set env = sh.Environment("PROCESS")')
-    [void]$lines.Add(('env("TZ") = "{0}"' -f (Escape-VbsString $Timezone)))
-    [void]$lines.Add(('env("LANG") = "{0}"' -f (Escape-VbsString $Locale)))
-    [void]$lines.Add(('env("LC_ALL") = "{0}"' -f (Escape-VbsString $Locale)))
-    [void]$lines.Add(('env("LC_MESSAGES") = "{0}"' -f (Escape-VbsString $Locale)))
-    [void]$lines.Add('env("AEGIS_RUNTIME_PROFILE") = "1"')
     [void]$lines.Add(('profDir = "{0}"' -f (Escape-VbsString $ProfileDir)))
     [void]$lines.Add('If Not fso.FolderExists(profDir) Then fso.CreateFolder(profDir)')
     [void]$lines.Add('url = "https://claude.ai"')
     [void]$lines.Add('If WScript.Arguments.Count > 0 Then url = WScript.Arguments(0)')
-
-    $extraProxy = ''
-    if ($NetworkPolicy -eq 'direct') {
-        [void]$lines.Add('env("HTTP_PROXY") = ""')
-        [void]$lines.Add('env("HTTPS_PROXY") = ""')
-        [void]$lines.Add('env("ALL_PROXY") = ""')
-    } else {
-        if ($null -ne $SysProxy -and $SysProxy.Configured -and -not [string]::IsNullOrWhiteSpace($SysProxy.Https)) {
-            [void]$lines.Add(('env("HTTP_PROXY") = "{0}"' -f (Escape-VbsString $SysProxy.Http)))
-            [void]$lines.Add(('env("HTTPS_PROXY") = "{0}"' -f (Escape-VbsString $SysProxy.Https)))
-            $extraProxy = ' --proxy-server="{0}" --proxy-bypass-list="127.0.0.1;localhost;::1"' -f $SysProxy.Https
-        }
-    }
-
-    $baseFlags = '--new-window --user-data-dir="{0}" --no-first-run --no-default-browser-check --lang={1} --force-webrtc-ip-handling-policy=disable_non_proxied_udp --enforce-webrtc-ip-permission-check{2}' -f $ProfileDir, $langFlag, $extraProxy
-    $cmdPrefix = '"{0}" {1} "' -f $BrowserInfo.ExePath, $baseFlags
-    [void]$lines.Add(('cmd = "{0}" & url & """"' -f (Escape-VbsString $cmdPrefix)))
-    # WindowStyle 1 = SW_SHOWNORMAL (always opens visible foreground browser window)
-    [void]$lines.Add('sh.Run cmd, 1, False')
+    [void]$lines.Add(('bgCmd = """" & psExe & """ -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & bgScript & """ -BrowserExe ""{0}"" -ProfileDir """ & profDir & """ -Url """ & Replace(url, """", "") & """"' -f (Escape-VbsString $BrowserInfo.ExePath)))
+    # WindowStyle 0 hides only the background CDP BrowserGuard PowerShell helper; BrowserGuard launches the browser window visibly in foreground
+    [void]$lines.Add('sh.Run bgCmd, 0, False')
     return (($lines -join "`r`n") + "`r`n")
 }
 
@@ -995,6 +982,12 @@ function Install-AegisRuntimeProfile {
     }
     Write-AegisPreflightAtomic -Path $preflightPath
 
+    $browserGuardPath = Join-Path $runtimeDir 'BrowserGuard.ps1'
+    if ($null -ne $BackupSession) {
+        [void](Backup-AegisFile -Session $BackupSession -Path $browserGuardPath)
+    }
+    Write-AegisBrowserGuardAtomic -Path $browserGuardPath
+
     $cliTargets = @(Find-AegisCliTargets -Names @('claude'))
     $writtenTargets = New-Object System.Collections.Generic.List[object]
 
@@ -1061,12 +1054,20 @@ function Install-AegisRuntimeProfile {
         }
     }
 
+    $safeCountry = if ($NetworkReport.RouteVerified -and -not (Test-AegisBlockedCountry $NetworkReport.CountryCode)) {
+        [string]$NetworkReport.CountryCode
+    } else {
+        ''
+    }
+    $browserLangProfile = Resolve-AegisBrowserLanguageProfile -CountryCode $safeCountry -Timezone $tz
+
     $browserInfo = Find-AegisChromiumBrowser
     $browserLauncherPath = ''
     $browserShortcutCreated = ''
     if ($browserInfo.Found) {
         $browserLauncherPath = Join-Path $runtimeDir 'Launch-ClaudeBrowser.vbs'
         $browserProfileDir = Join-Path (Get-AegisHome) 'browser-profile'
+        Set-AegisBrowserPreferencesAcceptLang -ProfileDir $browserProfileDir -AcceptLanguages $browserLangProfile.AcceptLanguages
         if ($null -ne $BackupSession) {
             [void](Backup-AegisFile -Session $BackupSession -Path $browserLauncherPath)
         }
@@ -1083,7 +1084,7 @@ function Install-AegisRuntimeProfile {
                 $sc.Arguments = "//NoLogo `"$browserLauncherPath`""
                 $sc.WindowStyle = 1
                 $sc.IconLocation = "$($browserInfo.ExePath),0"
-                $sc.Description = 'Clean isolated browser for claude.ai with Aegis timezone & WebRTC UDP guard'
+                $sc.Description = 'Clean isolated browser for claude.ai with Aegis timezone, language & WebRTC UDP guard'
                 $sc.Save()
                 $browserShortcutCreated = $brLnkPath
             } catch {
@@ -1101,29 +1102,26 @@ function Install-AegisRuntimeProfile {
         [void](Backup-AegisFile -Session $BackupSession -Path $profilePath)
     }
 
-    $safeCountry = if ($NetworkReport.RouteVerified -and -not (Test-AegisBlockedCountry $NetworkReport.CountryCode)) {
-        [string]$NetworkReport.CountryCode
-    } else {
-        ''
-    }
-
     $profileObj = [ordered]@{
-        version          = 1
-        updated_at       = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
-        timezone         = $tz
-        locale           = $locale
-        observed_country = $safeCountry
-        network_policy   = $policy
-        network_verified = ([bool]$NetworkReport.RouteVerified -and -not [string]::IsNullOrWhiteSpace($safeCountry))
-        preflight_guard  = $true
-        claude_dns       = 'system'
-        system_proxy     = [ordered]@{
+        version             = 1
+        updated_at          = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        timezone            = $tz
+        locale              = $locale
+        observed_country    = $safeCountry
+        browser_lang        = $browserLangProfile.PrimaryLang
+        browser_accept_lang = $browserLangProfile.AcceptLanguages
+        network_policy      = $policy
+        network_verified    = ([bool]$NetworkReport.RouteVerified -and -not [string]::IsNullOrWhiteSpace($safeCountry))
+        preflight_guard     = $true
+        browser_guard       = $true
+        claude_dns          = 'system'
+        system_proxy        = [ordered]@{
             configured = [bool]$sysProxy.Configured
             display    = $sysProxy.Display
         }
-        desktop_launcher = $desktopLauncherPath
-        browser_launcher = $browserLauncherPath
-        targets          = @($writtenTargets.ToArray())
+        desktop_launcher    = $desktopLauncherPath
+        browser_launcher    = $browserLauncherPath
+        targets             = @($writtenTargets.ToArray())
     }
     Write-AegisTextAtomic -Path $profilePath -Content (($profileObj | ConvertTo-Json -Depth 12) + "`r`n")
 
@@ -1140,9 +1138,10 @@ function Install-AegisRuntimeProfile {
         AutostartDisabled    = $autostartDisabled
         PlainShortcutRemoved = $plainShortcutRemoved
         BrowserFound         = $browserInfo.Found
-        BrowserName      = $browserInfo.Name
-        BrowserLauncher  = $browserLauncherPath
-        BrowserShortcut  = $browserShortcutCreated
+        BrowserName          = $browserInfo.Name
+        BrowserLang          = $browserLangProfile.PrimaryLang
+        BrowserLauncher      = $browserLauncherPath
+        BrowserShortcut      = $browserShortcutCreated
     }
 }
 
@@ -1235,13 +1234,20 @@ function Start-AegisProtectedBrowser {
     param([string]$Url = 'https://claude.ai')
     $browserInfo = Find-AegisChromiumBrowser
     if (-not $browserInfo.Found) {
-        return [PSCustomObject]@{ Ok = $false; Blocked = $false; Message = ''; Browser = ''; Path = '' }
+        return [PSCustomObject]@{ Ok = $false; Blocked = $false; Message = ''; Browser = ''; Timezone = ''; BrowserLang = ''; Path = '' }
     }
 
     $pf = Invoke-AegisLaunchPreflight -Mode 'cli' -App 'Claude Web'
     if (-not $pf.Allowed) {
-        return [PSCustomObject]@{ Ok = $false; Blocked = $true; Message = $pf.Message; Browser = $browserInfo.Name; Path = '' }
+        return [PSCustomObject]@{ Ok = $false; Blocked = $true; Message = $pf.Message; Browser = $browserInfo.Name; Timezone = ''; BrowserLang = ''; Path = '' }
     }
+
+    $runtimeDir = Join-Path (Get-AegisHome) 'runtime'
+    if (-not (Test-Path -LiteralPath $runtimeDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null
+    }
+    $browserGuardPath = Join-Path $runtimeDir 'BrowserGuard.ps1'
+    Write-AegisBrowserGuardAtomic -Path $browserGuardPath
 
     $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
     $status = Get-AegisRuntimeProfileStatus
@@ -1254,7 +1260,7 @@ function Start-AegisProtectedBrowser {
     if (-not $needsWrite) {
         try {
             $existingVbs = [System.IO.File]::ReadAllText($launcherPath, [System.Text.Encoding]::Unicode)
-            if ($existingVbs -notmatch 'aegis-preflight-guard-v1') { $needsWrite = $true }
+            if ($existingVbs -notmatch 'aegis-browser-launcher-v3') { $needsWrite = $true }
         } catch { $needsWrite = $true }
     }
     if ($needsWrite) {
@@ -1262,7 +1268,7 @@ function Start-AegisProtectedBrowser {
         $tz = if (-not [string]::IsNullOrWhiteSpace($status.Timezone)) { $status.Timezone } else { 'UTC' }
         $loc = if (-not [string]::IsNullOrWhiteSpace($status.Locale)) { $status.Locale } else { 'en_US.UTF-8' }
         $pol = if ($status.NetworkPolicy -in @('system', 'direct')) { $status.NetworkPolicy } elseif ($sysProxy.Configured) { 'system' } else { 'direct' }
-        $launcherPath = Join-Path (Get-AegisHome) 'runtime\Launch-ClaudeBrowser.vbs'
+        $launcherPath = Join-Path $runtimeDir 'Launch-ClaudeBrowser.vbs'
         $content = New-AegisBrowserLauncherContent -BrowserInfo $browserInfo -ProfileDir $profDir -Timezone $tz -Locale $loc -NetworkPolicy $pol -SysProxy $sysProxy
         Write-AegisVbsAtomic -Path $launcherPath -Content $content
     }
@@ -1278,38 +1284,34 @@ function Start-AegisProtectedBrowser {
             $sc.Arguments = "//NoLogo `"$launcherPath`""
             $sc.WindowStyle = 1
             $sc.IconLocation = "$($browserInfo.ExePath),0"
+            $sc.Description = 'Clean isolated browser for claude.ai with Aegis timezone, language & WebRTC UDP guard'
             $sc.Save()
         }
     } catch {
     }
 
-    # Launch browser directly since in-process preflight already verified the route (avoids running preflight twice!)
-    $sysProxyNow = Get-AegisSystemProxy
-    $tzNow = if (-not [string]::IsNullOrWhiteSpace($status.Timezone)) { $status.Timezone } else { 'UTC' }
-    $locNow = if (-not [string]::IsNullOrWhiteSpace($status.Locale)) { $status.Locale } else { 'en_US.UTF-8' }
-    $polNow = if ($status.NetworkPolicy -in @('system', 'direct')) { $status.NetworkPolicy } elseif ($sysProxyNow.Configured) { 'system' } else { 'direct' }
-    $langFlag = if ($locNow -like 'en_GB*') { 'en-GB' } else { 'en_US' }
-    $extraProxy = ''
-    if ($polNow -eq 'system' -and $sysProxyNow.Configured -and -not [string]::IsNullOrWhiteSpace($sysProxyNow.Https)) {
-        $extraProxy = " --proxy-server=`"$($sysProxyNow.Https)`" --proxy-bypass-list=`"127.0.0.1;localhost;::1`""
-    }
+    $langInfo = Resolve-AegisBrowserLanguageProfile -CountryCode $status.ObservedCountry -Timezone $status.Timezone
+    $tzLabel = if ($status.Active -and -not [string]::IsNullOrWhiteSpace($status.Timezone)) { $status.Timezone } else { 'auto (GeoIP)' }
+    $langLabel = if ($status.Active -and (-not [string]::IsNullOrWhiteSpace($status.ObservedCountry) -or $status.Timezone -ne 'UTC')) { $langInfo.PrimaryLang } else { 'auto (GeoIP)' }
+
+    $safeUrl = ($Url -replace '"', '')
+    if ([string]::IsNullOrWhiteSpace($safeUrl)) { $safeUrl = 'https://claude.ai' }
+
+    # Launch BrowserGuard.ps1 directly in background (avoids running preflight twice and applies CDP timezone + locale override)
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $browserInfo.ExePath
-    $psi.Arguments = "--new-window --user-data-dir=`"$profDir`" --no-first-run --no-default-browser-check --lang=$langFlag --force-webrtc-ip-handling-policy=disable_non_proxied_udp --enforce-webrtc-ip-permission-check$extraProxy `"$Url`""
+    $psi.FileName = $psExe
+    $psi.Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$browserGuardPath`" -BrowserExe `"$($browserInfo.ExePath)`" -ProfileDir `"$profDir`" -Url `"$safeUrl`""
     $psi.UseShellExecute = $false
-    $psi.EnvironmentVariables['TZ'] = $tzNow
-    $psi.EnvironmentVariables['LANG'] = $locNow
-    $psi.EnvironmentVariables['LC_ALL'] = $locNow
-    $psi.EnvironmentVariables['LC_MESSAGES'] = $locNow
-    $psi.EnvironmentVariables['AEGIS_RUNTIME_PROFILE'] = '1'
-    if ($polNow -eq 'direct') {
-        foreach ($k in @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy')) {
-            if ($psi.EnvironmentVariables.ContainsKey($k)) { $psi.EnvironmentVariables.Remove($k) }
-        }
-    } elseif ($sysProxyNow.Configured) {
-        if ($sysProxyNow.Http) { $psi.EnvironmentVariables['HTTP_PROXY'] = $sysProxyNow.Http }
-        if ($sysProxyNow.Https) { $psi.EnvironmentVariables['HTTPS_PROXY'] = $sysProxyNow.Https }
-    }
+    $psi.CreateNoWindow = $true
     [void][System.Diagnostics.Process]::Start($psi)
-    return [PSCustomObject]@{ Ok = $true; Blocked = $false; Message = ''; Browser = $browserInfo.Name; Path = $launcherPath }
+    return [PSCustomObject]@{
+        Ok          = $true
+        Blocked     = $false
+        Message     = ''
+        Browser     = $browserInfo.Name
+        Timezone    = $tzLabel
+        BrowserLang = $langLabel
+        Path        = $launcherPath
+    }
 }

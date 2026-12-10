@@ -53,6 +53,7 @@ $libRoot = Join-Path $PSScriptRoot 'lib'
 . (Join-Path $libRoot 'ConfigAudit.ps1')
 . (Join-Path $libRoot 'NetworkCheck.ps1')
 . (Join-Path $libRoot 'PreflightGuard.ps1')
+. (Join-Path $libRoot 'BrowserGuard.ps1')
 . (Join-Path $libRoot 'RuntimeProfile.ps1')
 
 Initialize-AegisConsole
@@ -691,7 +692,7 @@ function Invoke-ActionRepair {
         Write-AegisBadge -Status 'ok' -Label (Select-Text 'Автозапуск с ОС' 'OS auto-start') -Detail (Select-Text 'Отключён для Claude Desktop (защита от старта раньше VPN)' 'Disabled for Claude Desktop (prevents launching before VPN)')
     }
     if (-not [string]::IsNullOrWhiteSpace($rtResult.BrowserShortcut)) {
-        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Ярлык браузера' 'Browser shortcut') -Detail $rtResult.BrowserShortcut
+        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Ярлык браузера' 'Browser shortcut') -Detail ("$($rtResult.BrowserShortcut) (TZ=$($rtResult.Timezone), $($rtResult.BrowserLang))")
     }
     if ($repairedConfigs.Count -gt 0) {
         Write-AegisBadge -Status 'ok' -Label (Select-Text 'Исправлены настройки' 'Settings repaired') -Detail ($repairedConfigs -join ', ')
@@ -908,8 +909,8 @@ function Invoke-ActionLaunchBrowser {
     if ($res.Ok) {
         Write-AegisBadge -Status 'ok' -Label "Aegis Browser ($($res.Browser))" -Detail (
             Select-Text `
-                "Маршрут проверен · открыт с отдельными cookies, часовым поясом VPN и защитой WebRTC UDP ($($res.Path))" `
-                "Route verified · opened with separate cookies, VPN timezone and WebRTC UDP guard ($($res.Path))"
+                "Маршрут проверен · отдельные cookies · TZ=$($res.Timezone) · язык $($res.BrowserLang) · защита WebRTC UDP" `
+                "Route verified · separate cookies · TZ=$($res.Timezone) · lang $($res.BrowserLang) · WebRTC UDP guard"
         )
         Write-Host ''
         Write-AegisNote (
