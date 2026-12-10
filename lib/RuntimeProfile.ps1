@@ -617,7 +617,7 @@ function New-AegisBrowserLauncherContent {
     $preflightPath = Join-Path $runtimeDir 'Preflight.ps1'
     $browserGuardPath = Join-Path $runtimeDir 'BrowserGuard.ps1'
     $lines = New-Object System.Collections.Generic.List[string]
-    [void]$lines.Add("' aegis-browser-launcher-v3")
+    [void]$lines.Add("' aegis-browser-launcher-v4")
     [void]$lines.Add("' aegis-preflight-guard-v1")
     [void]$lines.Add('Option Explicit')
     [void]$lines.Add('Dim sh, fso, profDir, url, psExe, pfScript, bgScript, pfCmd, bgCmd, rc')
@@ -635,7 +635,7 @@ function New-AegisBrowserLauncherContent {
     [void]$lines.Add('If rc <> 0 Then WScript.Quit rc')
     [void]$lines.Add(('profDir = "{0}"' -f (Escape-VbsString $ProfileDir)))
     [void]$lines.Add('If Not fso.FolderExists(profDir) Then fso.CreateFolder(profDir)')
-    [void]$lines.Add('url = "https://claude.ai"')
+    [void]$lines.Add('url = "https://check.aigis.help/"')
     [void]$lines.Add('If WScript.Arguments.Count > 0 Then url = WScript.Arguments(0)')
     [void]$lines.Add(('bgCmd = """" & psExe & """ -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & bgScript & """ -BrowserExe ""{0}"" -ProfileDir """ & profDir & """ -Url """ & Replace(url, """", "") & """"' -f (Escape-VbsString $BrowserInfo.ExePath)))
     # WindowStyle 0 hides only the background CDP BrowserGuard PowerShell helper; BrowserGuard launches the browser window visibly in foreground
@@ -1231,7 +1231,7 @@ function Start-AegisProtectedDesktop {
 }
 
 function Start-AegisProtectedBrowser {
-    param([string]$Url = 'https://claude.ai')
+    param([string]$Url = 'https://check.aigis.help/')
     $browserInfo = Find-AegisChromiumBrowser
     if (-not $browserInfo.Found) {
         return [PSCustomObject]@{ Ok = $false; Blocked = $false; Message = ''; Browser = ''; Timezone = ''; BrowserLang = ''; Path = '' }
@@ -1260,7 +1260,7 @@ function Start-AegisProtectedBrowser {
     if (-not $needsWrite) {
         try {
             $existingVbs = [System.IO.File]::ReadAllText($launcherPath, [System.Text.Encoding]::Unicode)
-            if ($existingVbs -notmatch 'aegis-browser-launcher-v3') { $needsWrite = $true }
+            if ($existingVbs -notmatch 'aegis-browser-launcher-v4') { $needsWrite = $true }
         } catch { $needsWrite = $true }
     }
     if ($needsWrite) {
@@ -1295,7 +1295,7 @@ function Start-AegisProtectedBrowser {
     $langLabel = if ($status.Active -and (-not [string]::IsNullOrWhiteSpace($status.ObservedCountry) -or $status.Timezone -ne 'UTC')) { $langInfo.PrimaryLang } else { 'auto (GeoIP)' }
 
     $safeUrl = ($Url -replace '"', '')
-    if ([string]::IsNullOrWhiteSpace($safeUrl)) { $safeUrl = 'https://claude.ai' }
+    if ([string]::IsNullOrWhiteSpace($safeUrl)) { $safeUrl = 'https://check.aigis.help/' }
 
     # Launch BrowserGuard.ps1 directly in background (avoids running preflight twice and applies CDP timezone + locale override)
     $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'

@@ -288,7 +288,7 @@ param(
     [string]$BrowserExe,
     [Parameter(Mandatory = $true)]
     [string]$ProfileDir,
-    [string]$Url = 'https://claude.ai',
+    [string]$Url = 'https://check.aigis.help/',
     [string]$Timezone = '',
     [string]$CountryCode = '',
     [string]$ExtraFlags = '',
@@ -811,7 +811,7 @@ if (-not (Test-ValidTz $effTz)) {
     $effTz = if (-not [string]::IsNullOrWhiteSpace($effCc)) { Get-FallbackTzByCountry -Cc $effCc } else { 'UTC' }
 }
 $langInfo = Resolve-LangProfile -Cc $effCc -Tz $effTz
-if ([string]::IsNullOrWhiteSpace($Url)) { $Url = 'https://claude.ai' }
+if ([string]::IsNullOrWhiteSpace($Url)) { $Url = 'https://check.aigis.help/' }
 
 # Apply process environment before spawning browser
 $env:TZ = $effTz

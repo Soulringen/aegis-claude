@@ -36,7 +36,7 @@ PROJECT_DIR=""
 REPAIR_TIME=0
 DESKTOP_SHORTCUT=0
 BROWSER_SHORTCUT=0
-BROWSER_URL="https://claude.ai"
+BROWSER_URL="https://check.aigis.help/"
 APPLY=0
 FORCE=0
 AS_JSON=0
@@ -57,7 +57,7 @@ while [ $# -gt 0 ]; do
     --launch-browser) ACTION="browser" ;;
     --browser-url)
       shift
-      BROWSER_URL="${1:-https://claude.ai}"
+      BROWSER_URL="${1:-https://check.aigis.help/}"
       ;;
     --network) WITH_NETWORK=1 ;;
     --desktop-shortcut) DESKTOP_SHORTCUT=1 ;;
@@ -646,7 +646,7 @@ launch_protected_browser_macos() {
 
   # Auto-upgrade Launch-ClaudeBrowser.command (and Desktop shortcut if present) to v2 BrowserGuard
   local br_launcher="$RUNTIME_DIR/Launch-ClaudeBrowser.command"
-  if [ ! -f "$br_launcher" ] || ! grep -Fq "aegis-browser-launcher-v2" "$br_launcher" 2>/dev/null; then
+  if [ ! -f "$br_launcher" ] || ! grep -Fq "aegis-browser-launcher-v3" "$br_launcher" 2>/dev/null; then
     local q_pf q_bg q_br_bin q_prof_dir
     q_pf="$(sq_escape "$RUNTIME_DIR/preflight.sh")"
     q_bg="$(sq_escape "$RUNTIME_DIR/browser-guard.sh")"
@@ -654,14 +654,14 @@ launch_protected_browser_macos() {
     q_prof_dir="$(sq_escape "$AEGIS_HOME/browser-profile")"
     {
       printf '#!/bin/sh\n'
-      printf '# aegis-browser-launcher-v2\n'
+      printf '# aegis-browser-launcher-v3\n'
       printf '# aegis-preflight-guard-v1\n'
       printf "if [ ! -x '%s' ] || [ ! -x '%s' ]; then\n" "$q_pf" "$q_bg"
       printf "  echo '[ERROR] Aegis runtime guard files missing. Re-run Aegis Claude [2].' >&2\n"
       printf '  exit 78\n'
       printf 'fi\n'
       printf "'%s' gui 'Claude Web' || exit \$?\n" "$q_pf"
-      printf 'TARGET_URL="${1:-https://claude.ai}"\n'
+      printf 'TARGET_URL="${1:-https://check.aigis.help/}"\n'
       printf "exec '%s' '%s' '%s' \"\$TARGET_URL\"\n" "$q_bg" "$q_br_bin" "$q_prof_dir"
     } | write_atomic "$br_launcher"
     chmod 0755 "$br_launcher"
@@ -683,7 +683,7 @@ launch_protected_browser_macos() {
   mkdir -p "$AEGIS_HOME/browser-profile"
   "$RUNTIME_DIR/browser-guard.sh" "$br_bin" "$AEGIS_HOME/browser-profile" "$BROWSER_URL"
   ui_badge ok "$lbl" "$br_name · $(tr_text "маршрут проверен · отдельные cookies · TZ=$tz_lbl · язык $lang_lbl · защита WebRTC UDP" "route verified · separate cookies · TZ=$tz_lbl · lang $lang_lbl · WebRTC UDP guard")"
-  ui_note info "$(tr_text "При сбросе идентификаторов [5] профиль этого браузера очищается автоматически; основной браузер не затрагивается." "Reset [5] wipes this profile automatically without touching your main browser.")"
+  ui_note info "$(tr_text "Сначала откроется проверка https://check.aigis.help/ — убедитесь, что замечаний нет, затем перейдите на claude.ai в этом же окне. Cookies этого окна сохраняются между запусками и обновлениями Aegis; очищаются только при сбросе идентификаторов [5]." "The https://check.aigis.help/ checker opens first: make sure it shows no issues, then go to claude.ai in the same window. Cookies in this window persist across launches and Aegis updates; only Reset [5] wipes them.")"
   return 0
 }
 

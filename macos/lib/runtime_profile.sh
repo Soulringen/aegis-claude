@@ -649,7 +649,7 @@ set -u
 
 BROWSER_BIN="${1:-}"
 PROFILE_DIR="${2:-}"
-TARGET_URL="${3:-https://claude.ai}"
+TARGET_URL="${3:-https://check.aigis.help/}"
 OVERRIDE_TZ="${4:-}"
 OVERRIDE_CC="${5:-}"
 EXTRA_FLAGS="${6:-}"
@@ -658,7 +658,7 @@ if [ "${7:-}" = "--attach-only" ]; then ATTACH_ONLY=1; fi
 
 [ -n "$BROWSER_BIN" ] && [ -x "$BROWSER_BIN" ] || exit 1
 [ -n "$PROFILE_DIR" ] || exit 1
-[ -n "$TARGET_URL" ] || TARGET_URL="https://claude.ai"
+[ -n "$TARGET_URL" ] || TARGET_URL="https://check.aigis.help/"
 
 HOME_DIR="${HOME:-}"
 HOME_DIR="${HOME_DIR%/}"
@@ -1703,14 +1703,14 @@ install_macos_runtime_profile() {
     backup_track_file "$br_launcher"
     {
       printf '#!/bin/sh\n'
-      printf '# aegis-browser-launcher-v2\n'
+      printf '# aegis-browser-launcher-v3\n'
       printf '# aegis-preflight-guard-v1\n'
       printf "if [ ! -x '%s' ] || [ ! -x '%s' ]; then\n" "$q_pf" "$q_bg"
       printf "  echo '[ERROR] Aegis runtime guard files missing. Re-run Aegis Claude [2].' >&2\n"
       printf '  exit 78\n'
       printf 'fi\n'
       printf "'%s' gui 'Claude Web' || exit \$?\n" "$q_pf"
-      printf 'TARGET_URL="${1:-https://claude.ai}"\n'
+      printf 'TARGET_URL="${1:-https://check.aigis.help/}"\n'
       printf "exec '%s' '%s' '%s' \"\$TARGET_URL\"\n" "$q_bg" "$q_br_bin" "$q_prof_dir"
     } | write_atomic "$br_launcher"
     chmod 0755 "$br_launcher"

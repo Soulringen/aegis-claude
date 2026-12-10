@@ -26,7 +26,7 @@ param(
     [switch]$ResetIdentity,
     [switch]$LaunchDesktop,
     [switch]$LaunchBrowser,
-    [string]$BrowserUrl = 'https://claude.ai',
+    [string]$BrowserUrl = 'https://check.aigis.help/',
     [switch]$Network,
     [ValidateSet('auto', 'system', 'direct')]
     [string]$Route = 'auto',
@@ -915,8 +915,8 @@ function Invoke-ActionLaunchBrowser {
         Write-Host ''
         Write-AegisNote (
             Select-Text `
-                'Авторизуйтесь на claude.ai или откройте здесь ссылку OAuth из приложения Claude. При сбросе идентификаторов [5] этот профиль очищается автоматически, основной браузер не затрагивается.' `
-                'Sign in to claude.ai or open OAuth links from the Claude app here. Reset [5] wipes this profile automatically; your main browser is not affected.'
+                'Сначала откроется проверка https://check.aigis.help/ — убедитесь, что замечаний нет, затем перейдите на claude.ai в этом же окне. Сюда же вставляйте ссылки OAuth из приложения Claude. Cookies этого окна сохраняются между запусками и обновлениями Aegis; очищаются только при сбросе идентификаторов [5].' `
+                'The https://check.aigis.help/ checker opens first: make sure it shows no issues, then go to claude.ai in the same window. Paste OAuth links from the Claude app here as well. Cookies in this window persist across launches and Aegis updates; only Reset [5] wipes them.'
         )
         return 0
     }
