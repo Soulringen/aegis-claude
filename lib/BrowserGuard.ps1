@@ -282,7 +282,7 @@ function Get-AegisStandaloneBrowserGuardScript {
     # seeds Default\Preferences intl.accept_languages, and exits automatically when the browser closes.
     return @'
 #Requires -Version 5.1
-# aegis-browser-guard-v1
+# aegis-browser-guard-v2
 param(
     [Parameter(Mandatory = $true)]
     [string]$BrowserExe,
@@ -292,7 +292,8 @@ param(
     [string]$Timezone = '',
     [string]$CountryCode = '',
     [string]$ExtraFlags = '',
-    [switch]$IgnoreSavedProfile
+    [switch]$IgnoreSavedProfile,
+    [switch]$AttachOnly
 )
 
 Set-StrictMode -Version 2.0
@@ -683,6 +684,29 @@ function Update-PreferencesAcceptLang {
     }
 }
 
+function Test-ProfileLockHeld {
+    param([string]$ProfDir)
+    $lockPath = Join-Path $ProfDir 'lockfile'
+    if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) { return $false }
+    try {
+        $fi = Get-Item -LiteralPath $lockPath -Force -ErrorAction Stop
+        if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+    } catch {
+        return $false
+    }
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        return $false
+    } catch [System.IO.IOException] {
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $fs) { $fs.Dispose() }
+    }
+}
+
 function Get-ActiveDevToolsEndpoint {
     param([string]$ProfDir)
     $portFile = Join-Path $ProfDir 'DevToolsActivePort'
@@ -818,27 +842,52 @@ $hashHex = try {
 } finally {
     $sha.Dispose()
 }
-$mutex = New-Object System.Threading.Mutex($false, "Local\AegisClaudeBrowserGuard_$hashHex")
+$mutex = $null
 $ownsMutex = $false
 
 try {
     try {
-        $ownsMutex = $mutex.WaitOne(0)
-    } catch [System.Threading.AbandonedMutexException] {
+        $mSec = New-Object System.Security.AccessControl.MutexSecurity
+        $cuSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        if ($null -ne $cuSid) {
+            $mSec.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule($cuSid, [System.Security.AccessControl.MutexRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+        }
+        $auSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::AuthenticatedUserSid, $null)
+        $mSec.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule($auSid, [System.Security.AccessControl.MutexRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+        $createdNew = $false
+        $mutex = New-Object System.Threading.Mutex($false, "Local\AegisClaudeBrowserGuard_$hashHex", [ref]$createdNew, $mSec)
+        try {
+            $ownsMutex = $mutex.WaitOne(0)
+        } catch [System.Threading.AbandonedMutexException] {
+            $ownsMutex = $true
+        }
+    } catch [System.UnauthorizedAccessException] {
+        $ownsMutex = $false
+    } catch {
         $ownsMutex = $true
     }
 
-    $existingEp = Get-ActiveDevToolsEndpoint -ProfDir $ProfileDir
-    if ($null -ne $existingEp -and -not $ownsMutex) {
-        # Active browser + active BrowserGuard sidecar already running: open new window directly
-        [void](Start-Process -FilePath $BrowserExe -ArgumentList "$commonFlags `"$Url`"" -WindowStyle Normal)
+    if (-not $ownsMutex) {
+        # Active BrowserGuard sidecar already owns this profile (either attached or finishing cold start)
+        if (-not $AttachOnly) {
+            [void](Start-Process -FilePath $BrowserExe -ArgumentList "$commonFlags `"$Url`"" -WindowStyle Normal)
+        }
         exit 0
     }
 
+    $existingEp = Get-ActiveDevToolsEndpoint -ProfDir $ProfileDir
     $wsEndpoint = $existingEp
     $initialNavNeeded = $false
 
     if ($null -eq $wsEndpoint) {
+        if ($AttachOnly) { exit 0 }
+
+        # If lockfile is already exclusively held without DevToolsActivePort, an older non-CDP browser instance owns the profile
+        if (Test-ProfileLockHeld -ProfDir $ProfileDir) {
+            [void](Start-Process -FilePath $BrowserExe -ArgumentList "--user-data-dir=`"$ProfileDir`" `"$Url`"" -WindowStyle Normal)
+            exit 0
+        }
+
         # Cold start: clean stale DevToolsActivePort, seed Preferences accept_languages, open about:blank first
         $stalePortFile = Join-Path $ProfileDir 'DevToolsActivePort'
         if (Test-Path -LiteralPath $stalePortFile) {
@@ -846,19 +895,21 @@ try {
         }
         Update-PreferencesAcceptLang -ProfDir $ProfileDir -AcceptLangs $langInfo.AcceptLanguages
 
-        $browserProc = Start-Process -FilePath $BrowserExe -ArgumentList "$commonFlags `"about:blank`"" -WindowStyle Normal -PassThru
+        [void](Start-Process -FilePath $BrowserExe -ArgumentList "$commonFlags `"about:blank`"" -WindowStyle Normal)
         $initialNavNeeded = ($Url -ne 'about:blank')
 
-        $deadline = [DateTime]::UtcNow.AddMilliseconds(3800)
+        # Do NOT break when the initial launcher PID exits: elevated Chrome on Windows de-elevates via
+        # Explorer (spawning child chrome.exe --do-not-de-elevate) and exits its launcher stub in ~50ms
+        # before the de-elevated browser process writes DevToolsActivePort (~300-800ms).
+        $deadline = [DateTime]::UtcNow.AddMilliseconds(8000)
         while ([DateTime]::UtcNow -lt $deadline) {
             $wsEndpoint = Get-ActiveDevToolsEndpoint -ProfDir $ProfileDir
             if ($null -ne $wsEndpoint) { break }
-            if ($null -ne $browserProc -and $browserProc.HasExited) { break }
             Start-Sleep -Milliseconds 30
         }
 
         if ($null -eq $wsEndpoint) {
-            # Fallback if remote debugging is policy-disabled or delegated to an older non-CDP browser instance
+            # Fallback if remote debugging is policy-disabled
             if ($initialNavNeeded) {
                 [void](Start-Process -FilePath $BrowserExe -ArgumentList "--user-data-dir=`"$ProfileDir`" `"$Url`"" -WindowStyle Normal)
             }
@@ -904,7 +955,7 @@ try {
         flatten                = $true
     }
 
-    if ($null -ne $existingEp) {
+    if ($null -ne $existingEp -and -not $AttachOnly) {
         # Browser was already open without a guard sidecar: now that auto-attach is active, open the requested window
         [void](Start-Process -FilePath $BrowserExe -ArgumentList "$commonFlags `"$Url`"" -WindowStyle Normal)
     }
@@ -959,6 +1010,7 @@ try {
                 Send-CdpMsg -Id ($msgId++) -Method 'Emulation.setLocaleOverride' -Params @{ locale = $langInfo.IcuLocale } -SessionId $sid
             } elseif ($tType -in @('worker', 'shared_worker', 'service_worker')) {
                 Send-CdpMsg -Id ($msgId++) -Method 'Emulation.setTimezoneOverride' -Params @{ timezoneId = $effTz } -SessionId $sid
+                Send-CdpMsg -Id ($msgId++) -Method 'Emulation.setLocaleOverride' -Params @{ locale = $langInfo.IcuLocale } -SessionId $sid
             }
 
             Send-CdpMsg -Id ($msgId++) -Method 'Runtime.runIfWaitingForDebugger' -Params @{} -SessionId $sid
@@ -978,10 +1030,12 @@ try {
 
     try { $ws.Dispose() } catch {}
 } finally {
-    if ($ownsMutex) {
+    if ($ownsMutex -and $null -ne $mutex) {
         try { $mutex.ReleaseMutex() } catch {}
     }
-    try { $mutex.Dispose() } catch {}
+    if ($null -ne $mutex) {
+        try { $mutex.Dispose() } catch {}
+    }
 }
 '@
 }

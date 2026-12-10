@@ -653,6 +653,8 @@ TARGET_URL="${3:-https://claude.ai}"
 OVERRIDE_TZ="${4:-}"
 OVERRIDE_CC="${5:-}"
 EXTRA_FLAGS="${6:-}"
+ATTACH_ONLY="${AEGIS_BROWSER_ATTACH_ONLY:-0}"
+if [ "${7:-}" = "--attach-only" ]; then ATTACH_ONLY=1; fi
 
 [ -n "$BROWSER_BIN" ] && [ -x "$BROWSER_BIN" ] || exit 1
 [ -n "$PROFILE_DIR" ] || exit 1
@@ -1066,8 +1068,10 @@ if [ -f "$PID_FILE" ] && [ ! -L "$PID_FILE" ]; then
   esac
 fi
 
-if [ "$DEVTOOLS_ALIVE" -eq 1 ] && [ "$GUARD_ALIVE" -eq 1 ]; then
-  launch_browser_cmd "$TARGET_URL"
+if [ "$GUARD_ALIVE" -eq 1 ]; then
+  if [ "$ATTACH_ONLY" != "1" ]; then
+    launch_browser_cmd "$TARGET_URL"
+  fi
   exit 0
 fi
 
@@ -1144,16 +1148,9 @@ sub fallback_open {
 }
 
 my ($port, $ws_path);
-my $dead_ticks = 0;
-for (1..125) {
+for (1..250) {
   ($port, $ws_path) = probe_endpoint();
   last if $port && $ws_path;
-  if ($mode eq "cold" && $br_pid =~ /^\d+$/ && $br_pid > 0) {
-    if (!kill(0, int($br_pid))) {
-      $dead_ticks++;
-      last if $dead_ticks >= 10; # 300ms grace after launcher exit
-    }
-  }
   select(undef, undef, undef, 0.03);
 }
 
@@ -1332,6 +1329,7 @@ while (defined(my $txt = ws_recv_message())) {
       cdp_send($next_id++, "Emulation.setLocaleOverride", { locale => $icu_loc }, $sid) if length($icu_loc);
     } elsif ($tt eq "worker" || $tt eq "shared_worker" || $tt eq "service_worker") {
       cdp_send($next_id++, "Emulation.setTimezoneOverride", { timezoneId => $tz }, $sid) if length($tz);
+      cdp_send($next_id++, "Emulation.setLocaleOverride", { locale => $icu_loc }, $sid) if length($icu_loc);
     }
 
     cdp_send($next_id++, "Runtime.runIfWaitingForDebugger", {}, $sid);
@@ -1352,10 +1350,30 @@ AEGIS_PERL_CDP_EOF
 }
 
 if [ "$DEVTOOLS_ALIVE" -eq 1 ]; then
-  # Browser is open without an active guard daemon: attach daemon first, then open new window
+  # Browser is open without an active guard daemon: attach daemon first, then open new window unless attach-only
   start_perl_cdp_daemon "attach" "0"
   "$PERL_BIN" -e 'select(undef, undef, undef, 0.10);' 2>/dev/null || true
-  launch_browser_cmd "$TARGET_URL"
+  if [ "$ATTACH_ONLY" != "1" ]; then
+    launch_browser_cmd "$TARGET_URL"
+  fi
+  exit 0
+fi
+
+if [ "$ATTACH_ONLY" = "1" ]; then
+  exit 0
+fi
+
+# If SingletonLock already points to a live local PID without DevToolsActivePort, an older non-CDP browser owns the profile
+if "$PERL_BIN" -e '
+  my ($prof_dir) = @ARGV;
+  my $sl = "$prof_dir/SingletonLock";
+  exit 1 unless -l $sl;
+  my $t = readlink($sl);
+  exit 1 unless defined $t && $t =~ /-(\d+)$/;
+  my $lpid = int($1);
+  exit(($lpid > 0 && kill(0, $lpid)) ? 0 : 1);
+' "$PROFILE_DIR" 2>/dev/null; then
+  "$BROWSER_BIN" "--user-data-dir=$PROFILE_DIR" "$TARGET_URL" >/dev/null 2>&1 </dev/null &
   exit 0
 fi
 
