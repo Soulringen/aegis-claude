@@ -778,7 +778,8 @@ function Invoke-ActionResetIdentity {
     $resetScript = Join-Path $PSScriptRoot 'Reset-ClaudeIdentity.ps1'
     if (-not (Test-Path -LiteralPath $resetScript -PathType Leaf)) {
         Write-AegisBadge -Status 'err' -Label (Select-Text 'Сброс идентификаторов' 'Identifier reset') -Detail ((Select-Text 'Не найден файл ' 'Missing file ') + $resetScript)
-        return 1
+        $global:LASTEXITCODE = 1
+        return
     }
     $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $childArgs = New-Object System.Collections.Generic.List[string]
@@ -795,8 +796,9 @@ function Invoke-ActionResetIdentity {
     $prevFlag = $env:AEGIS_FROM_MENU
     if ($FromMenu) { $env:AEGIS_FROM_MENU = '1' }
     try {
+        # Call directly without wrapping in [void](...) or pipeline assignment so PowerShell
+        # never redirects/swallows the child process's console output or disables its colors.
         & $psExe @childArgs
-        return $LASTEXITCODE
     } finally {
         $env:AEGIS_FROM_MENU = $prevFlag
     }
@@ -951,8 +953,8 @@ if (-not [string]::IsNullOrWhiteSpace($Restore)) {
     exit $ec
 }
 if ($ResetIdentity) {
-    $ec = [int](Invoke-ActionResetIdentity | Select-Object -Last 1)
-    exit $ec
+    Invoke-ActionResetIdentity
+    exit $(if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 })
 }
 if ($LaunchDesktop) {
     $ec = [int](Invoke-ActionLaunchDesktop | Select-Object -Last 1)
@@ -1047,7 +1049,7 @@ while ($true) {
         'reset' {
             $currentIndex = 4
             try { Clear-Host } catch {}
-            [void](Invoke-ActionResetIdentity -FromMenu $true)
+            Invoke-ActionResetIdentity -FromMenu $true
             Wait-AegisKey
         }
         'restore' {
