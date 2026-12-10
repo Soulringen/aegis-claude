@@ -235,23 +235,26 @@ ui_badge() {
     info)   icon="$G_INFO"; col="$C_INFO"; det_col="" ;;
     active) icon="$G_ACTIVE"; col="$C_ACCENT"; det_col="" ;;
   esac
-  # Detail column = 2 (margin) + 1 (glyph) + 1 + 22 (label) + 1 = 27
-  local lpad=$((22 - ${#lbl}))
+  # Detail column = 2 (margin) + 1 (glyph) + 1 + 24 (label) + 1 = 29
+  # Long labels always keep at least two spaces before the detail text.
+  local lpad=$((24 - ${#lbl}))
+  [ "$lpad" -lt 1 ] && [ "${#lbl}" -ge 24 ] && lpad=1
   [ "$lpad" -lt 0 ] && lpad=0
-  local avail=$((UI_COLS - 28))
+  local ind=$((4 + ${#lbl} + lpad + 1))
+  local avail=$((UI_COLS - ind - 1))
   [ "$avail" -lt 24 ] && avail=24
   ui_wrap "$det" "$avail"
   printf '  %s%s%s %s%s%s%*s %s%s%s\n' "$col" "$icon" "$C_RESET" "$C_BOLD" "$lbl" "$C_RESET" "$lpad" '' "$det_col" "${UI_WRAP_LINES[0]}" "$C_RESET"
   local i=1
   while [ "$i" -lt "${#UI_WRAP_LINES[@]}" ]; do
-    printf '%27s%s%s%s\n' '' "$det_col" "${UI_WRAP_LINES[$i]}" "$C_RESET"
+    printf '%*s%s%s%s\n' "$ind" '' "$det_col" "${UI_WRAP_LINES[$i]}" "$C_RESET"
     i=$((i + 1))
   done
 }
 
 ui_subitem() {
   # Muted list item aligned under the badge detail column
-  printf '%27s%s· %s%s\n' '' "$C_MUTED" "$1" "$C_RESET"
+  printf '%29s%s· %s%s\n' '' "$C_MUTED" "$1" "$C_RESET"
 }
 
 ui_short_path() {

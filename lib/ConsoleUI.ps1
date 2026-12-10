@@ -5,7 +5,7 @@ $script:AegisVTEnabled = $false
 $script:AegisLang = 'ru'
 $script:AegisUnicode = $true
 $script:AegisGlyphs = @{}
-$script:AegisLabelWidth = 22
+$script:AegisLabelWidth = 24
 $script:AegisBoxWidth = 68
 $script:AegisTallyOn = $false
 $script:AegisTally = @{ ok = 0; warn = 0; err = 0 }
@@ -375,7 +375,8 @@ function Write-AegisBadge {
     $iconStyle = if ($Status -eq 'active') { 'accent' } else { $Status }
     $detailStyle = switch ($Status) { 'warn' { 'warn' } 'err' { 'err' } 'muted' { 'muted' } default { 'default' } }
 
-    $paddedLabel = if ($Label.Length -lt $script:AegisLabelWidth) { $Label.PadRight($script:AegisLabelWidth) } else { $Label }
+    # Always keep at least two spaces between the label and the detail text, even for long labels
+    $paddedLabel = if ($Label.Length -lt $script:AegisLabelWidth) { $Label.PadRight($script:AegisLabelWidth) } else { $Label + ' ' }
     $indent = 4 + $paddedLabel.Length + 1
     $avail = [Math]::Max(24, (Get-AegisConsoleWidth) - $indent - 1)
     $lines = @(Split-AegisText $Detail $avail)
@@ -425,8 +426,15 @@ function Write-AegisHeader {
     $spaces = ' ' * $padCount
 
     $h = [string][char]0x2500
+    # Rounded corners (U+256D..U+2570) are missing from Consolas / Lucida Console in classic conhost
+    # and render as '?'; square corners (U+250C/2510/2514/2518) exist in every console font.
+    if ($script:AegisUnicode) {
+        $cTL = [char]0x256D; $cTR = [char]0x256E; $cBL = [char]0x2570; $cBR = [char]0x256F
+    } else {
+        $cTL = [char]0x250C; $cTR = [char]0x2510; $cBL = [char]0x2514; $cBR = [char]0x2518
+    }
     Write-Host ''
-    Write-AegisLine ('  ' + [char]0x256D + ($h * $inner) + [char]0x256E) 'border'
+    Write-AegisLine ('  ' + $cTL + ($h * $inner) + $cTR) 'border'
     Write-AegisSegments @(
         ('  ' + [char]0x2502), 'border',
         "  $titleText", 'accentB',
@@ -436,7 +444,7 @@ function Write-AegisHeader {
         "$langBadge  ", 'muted',
         ([string][char]0x2502), 'border'
     )
-    Write-AegisLine ('  ' + [char]0x2570 + ($h * $inner) + [char]0x256F) 'border'
+    Write-AegisLine ('  ' + $cBL + ($h * $inner) + $cBR) 'border'
 }
 
 function Write-AegisSection {

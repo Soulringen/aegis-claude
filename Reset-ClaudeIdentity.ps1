@@ -54,7 +54,7 @@ if (Test-Path -LiteralPath $consoleUi -PathType Leaf) {
     function Write-AegisSegments { param([object[]]$Segments) $s = ''; for ($i = 0; $i -lt $Segments.Count; $i += 2) { $s += [string]$Segments[$i] }; Write-Host $s }
     function Write-AegisHeader { param([string]$Subtitle = '') Write-Host ''; Write-Host "  AEGIS CLAUDE v2.0  -  $Subtitle"; Write-Host ('  ' + ('-' * 68)) }
     function Write-AegisSection { param([string]$Title) Write-Host ''; Write-Host "  $Title" }
-    function Write-AegisBadge { param([string]$Status, [string]$Label, [string]$Detail = '') Write-Host ('  {0} {1} {2}' -f (Get-AegisGlyph $Status), $Label.PadRight(22), $Detail) }
+    function Write-AegisBadge { param([string]$Status, [string]$Label, [string]$Detail = '') Write-Host ('  {0} {1} {2}' -f (Get-AegisGlyph $Status), $(if ($Label.Length -lt 24) { $Label.PadRight(24) } else { $Label + ' ' }), $Detail) }
     function Write-AegisStep { param([string]$Text) Write-Host "  - $Text" }
     function Write-AegisDetailLine { param([string]$Text) Write-Host "      $Text" }
     function Write-AegisNote { param([string]$Text, [string]$Role = 'info', [string]$Style = 'muted') Write-Host "  $Text" }
