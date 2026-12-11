@@ -1073,6 +1073,8 @@ function Install-AegisRuntimeProfile {
         }
         $brContent = New-AegisBrowserLauncherContent -BrowserInfo $browserInfo -ProfileDir $browserProfileDir -Timezone $tz -Locale $locale -NetworkPolicy $policy -SysProxy $sysProxy
         Write-AegisVbsAtomic -Path $browserLauncherPath -Content $brContent
+        # Badged browser icon (taskbar + shortcut) is written even when no Desktop shortcut is requested
+        [void](Write-AegisBrowserBadgeIcon -BrowserExe $browserInfo.ExePath -Path (Join-Path $runtimeDir 'aegis-browser.ico'))
 
         $desktopFolder = [Environment]::GetFolderPath('Desktop')
         $brLnkPath = if (-not [string]::IsNullOrWhiteSpace($desktopFolder)) { Join-Path $desktopFolder 'Claude Web (Aegis Browser).lnk' } else { '' }
@@ -1083,7 +1085,7 @@ function Install-AegisRuntimeProfile {
                 $sc.TargetPath = $wscriptExe
                 $sc.Arguments = "//NoLogo `"$browserLauncherPath`""
                 $sc.WindowStyle = 1
-                $sc.IconLocation = "$($browserInfo.ExePath),0"
+                $sc.IconLocation = (Get-AegisBrowserShortcutIconLocation -BrowserInfo $browserInfo -RuntimeDir $runtimeDir)
                 $sc.Description = 'Clean isolated browser for claude.ai with Aegis timezone, language & WebRTC UDP guard'
                 $sc.Save()
                 $browserShortcutCreated = $brLnkPath
@@ -1248,6 +1250,7 @@ function Start-AegisProtectedBrowser {
     }
     $browserGuardPath = Join-Path $runtimeDir 'BrowserGuard.ps1'
     Write-AegisBrowserGuardAtomic -Path $browserGuardPath
+    $brIconLocation = Get-AegisBrowserShortcutIconLocation -BrowserInfo $browserInfo -RuntimeDir $runtimeDir
 
     $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
     $status = Get-AegisRuntimeProfileStatus
@@ -1283,7 +1286,7 @@ function Start-AegisProtectedBrowser {
             $sc.TargetPath = $wscriptExe
             $sc.Arguments = "//NoLogo `"$launcherPath`""
             $sc.WindowStyle = 1
-            $sc.IconLocation = "$($browserInfo.ExePath),0"
+            $sc.IconLocation = $brIconLocation
             $sc.Description = 'Clean isolated browser for claude.ai with Aegis timezone, language & WebRTC UDP guard'
             $sc.Save()
         }

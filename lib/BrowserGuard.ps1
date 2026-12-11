@@ -300,6 +300,8 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $BlockedCountries = @('RU', 'BY', 'CN', 'IR', 'KP', 'SY', 'CU')
+# Precompiled taskbar-identity helper written next to this script by Aegis Claude (empty when unavailable)
+$WinNativeDllName = '__AEGIS_WINNATIVE_DLL__'
 $SensitiveIana = @(
     'Europe/Moscow', 'Europe/Minsk', 'Europe/Kaliningrad', 'Europe/Samara', 'Europe/Volgograd',
     'Asia/Yekaterinburg', 'Asia/Omsk', 'Asia/Novosibirsk', 'Asia/Krasnoyarsk', 'Asia/Irkutsk',
@@ -745,6 +747,43 @@ function Get-ActiveDevToolsEndpoint {
     return $null
 }
 
+function Get-BrowserMainPid {
+    param([string]$Exe, [string]$ProfDir)
+    try {
+        $leaf = [System.IO.Path]::GetFileName($Exe)
+        $needle = [System.IO.Path]::GetFullPath($ProfDir).TrimEnd('\').ToLowerInvariant()
+        $procs = @(Get-CimInstance Win32_Process -Filter ("Name = '" + $leaf.Replace("'", "''") + "'") -ErrorAction Stop)
+        $best = $null
+        foreach ($p in $procs) {
+            $cl = [string]$p.CommandLine
+            if ([string]::IsNullOrWhiteSpace($cl)) { continue }
+            $lc = $cl.ToLowerInvariant()
+            if ($lc.Contains('--type=')) { continue }
+            if (-not $lc.Contains($needle)) { continue }
+            if ($null -eq $best -or $p.CreationDate -lt $best.CreationDate) { $best = $p }
+        }
+        if ($null -ne $best) { return [int]$best.ProcessId }
+    } catch {}
+    return 0
+}
+
+function Start-WindowIdentity {
+    # Separate taskbar group + browser icon with the Aegis shield badge, so this window never looks like the personal browser
+    try {
+        if ([string]::IsNullOrWhiteSpace($WinNativeDllName) -or $WinNativeDllName.StartsWith('__')) { return }
+        $dllPath = Join-Path $PSScriptRoot $WinNativeDllName
+        $icoPath = Join-Path $PSScriptRoot 'aegis-browser.ico'
+        if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf) -or -not (Test-Path -LiteralPath $icoPath -PathType Leaf)) { return }
+        if (-not ('AegisWinNative.WindowIdentity' -as [type])) { [void][System.Reflection.Assembly]::LoadFile($dllPath) }
+        $mainPid = Get-BrowserMainPid -Exe $BrowserExe -ProfDir $ProfileDir
+        if ($mainPid -le 0) { return }
+        $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
+        $launcherVbs = Join-Path $PSScriptRoot 'Launch-ClaudeBrowser.vbs'
+        $relaunch = '"' + $wscriptExe + '" //NoLogo "' + $launcherVbs + '"'
+        [AegisWinNative.WindowIdentity]::Start($mainPid, $icoPath, 'AegisClaude.Browser', $relaunch, 'Claude Web (Aegis Browser)')
+    } catch {}
+}
+
 if (-not (Test-Path -LiteralPath $BrowserExe -PathType Leaf)) { exit 1 }
 if (-not (Test-Path -LiteralPath $ProfileDir -PathType Container)) {
     New-Item -ItemType Directory -Path $ProfileDir -Force | Out-Null
@@ -961,10 +1000,16 @@ try {
     }
 
     $navigated = (-not $initialNavNeeded)
+    $identityStarted = $false
     $recvBuf = New-Object byte[] 65536
     $recvSeg = New-Object System.ArraySegment[byte] -ArgumentList @(,$recvBuf)
 
     while ($ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
+        if (-not $identityStarted -and $navigated) {
+            # Started only after the first page has been released, so it never delays page load
+            $identityStarted = $true
+            Start-WindowIdentity
+        }
         $ms = New-Object System.IO.MemoryStream
         $closed = $false
         try {
@@ -1042,7 +1087,13 @@ try {
 
 function Write-AegisBrowserGuardAtomic {
     param([string]$Path)
-    $raw = Get-AegisStandaloneBrowserGuardScript
+    $dllName = ''
+    try {
+        $dllName = [System.IO.Path]::GetFileName((Install-AegisWinNativeDll -Dir (Split-Path -Parent $Path)))
+    } catch {
+        $dllName = ''
+    }
+    $raw = (Get-AegisStandaloneBrowserGuardScript).Replace('__AEGIS_WINNATIVE_DLL__', $dllName)
     $text = ($raw -replace "`r?`n", "`r`n").TrimEnd() + "`r`n"
     $utf8Bom = New-Object System.Text.UTF8Encoding($true)
     $preamble = $utf8Bom.GetPreamble()
@@ -1051,4 +1102,485 @@ function Write-AegisBrowserGuardAtomic {
     [Array]::Copy($preamble, 0, $all, 0, $preamble.Length)
     [Array]::Copy($body, 0, $all, $preamble.Length, $body.Length)
     Write-AegisFileAtomic -Path $Path -Bytes $all
+}
+
+# ---- Aegis Browser taskbar identity (badged browser icon + separate taskbar group) ----
+
+function Get-AegisWinNativeSource {
+    # C# helpers compiled once into runtime\AegisWinNative-<hash>.dll:
+    #  - BadgeIcon.Write: extracts the installed browser icon (16..256 px, alpha) and overlays the Aegis shield badge.
+    #  - WindowIdentity.Start: background thread that gives Aegis Browser windows their own taskbar group
+    #    (AppUserModelID + relaunch command/icon) and the badged window icon, re-applying it to new windows.
+    return @'
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace AegisWinNative
+{
+    public static class BadgeIcon
+    {
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern uint PrivateExtractIconsW(string file, int index, int cx, int cy, IntPtr[] icons, uint[] ids, uint count, uint flags);
+        [DllImport("user32.dll")]
+        static extern bool DestroyIcon(IntPtr h);
+
+        static readonly int[] Sizes = new int[] { 16, 20, 24, 32, 40, 48, 64, 96, 128, 256 };
+
+        static Bitmap ExtractBrowser(string exe, int size)
+        {
+            IntPtr[] h = new IntPtr[1];
+            uint[] ids = new uint[1];
+            uint n = PrivateExtractIconsW(exe, 0, size, size, h, ids, 1, 0);
+            if (n == 0 || n == 0xFFFFFFFF || h[0] == IntPtr.Zero) return null;
+            try
+            {
+                using (Icon ic = Icon.FromHandle(h[0]))
+                {
+                    Bitmap src = ic.ToBitmap();
+                    if (src.Width == size && src.Height == size) return src;
+                    Bitmap scaled = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+                    using (Graphics g = Graphics.FromImage(scaled))
+                    {
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.DrawImage(src, 0, 0, size, size);
+                    }
+                    src.Dispose();
+                    return scaled;
+                }
+            }
+            finally
+            {
+                DestroyIcon(h[0]);
+            }
+        }
+
+        static GraphicsPath RoundRect(RectangleF r, float rad)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = rad * 2f;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        static void DrawBadge(Graphics g, int size)
+        {
+            float b = (float)Math.Round(size * (size <= 24 ? 0.66 : 0.58));
+            float x = size - b;
+            float y = size - b;
+            float ring = Math.Max(1f, (float)Math.Round(b * 0.09));
+            RectangleF outer = new RectangleF(x, y, b, b);
+            RectangleF inner = new RectangleF(x + ring, y + ring, b - 2f * ring, b - 2f * ring);
+            using (GraphicsPath po = RoundRect(outer, b * 0.27f))
+            using (SolidBrush white = new SolidBrush(Color.White))
+            {
+                g.FillPath(white, po);
+            }
+            using (GraphicsPath pi = RoundRect(inner, inner.Width * 0.25f))
+            using (SolidBrush terra = new SolidBrush(Color.FromArgb(255, 217, 119, 87)))
+            {
+                g.FillPath(terra, pi);
+            }
+            float k = inner.Width / 32f;
+            float ox = inner.X;
+            float oy = inner.Y;
+            Func<float, float, PointF> P = (px, py) => new PointF(ox + px * k, oy + py * k);
+            using (GraphicsPath sh = new GraphicsPath())
+            {
+                sh.AddBezier(P(16f, 26f), P(16f, 26f), P(23f, 22.5f), P(23f, 17.25f));
+                sh.AddLine(P(23f, 17.25f), P(23f, 10.5f));
+                sh.AddLine(P(23f, 10.5f), P(16f, 8f));
+                sh.AddLine(P(16f, 8f), P(9f, 10.5f));
+                sh.AddLine(P(9f, 10.5f), P(9f, 17.25f));
+                sh.AddBezier(P(9f, 17.25f), P(9f, 22.5f), P(16f, 26f), P(16f, 26f));
+                sh.CloseFigure();
+                if (inner.Width < 20f)
+                {
+                    // Small sizes: solid white shield (with a terracotta check when there is room) stays legible
+                    using (SolidBrush white2 = new SolidBrush(Color.White)) { g.FillPath(white2, sh); }
+                    if (inner.Width >= 13f)
+                    {
+                        using (Pen chk = new Pen(Color.FromArgb(255, 217, 119, 87), Math.Max(1f, 2.4f * k)))
+                        {
+                            chk.LineJoin = LineJoin.Round;
+                            chk.StartCap = LineCap.Round;
+                            chk.EndCap = LineCap.Round;
+                            g.DrawLines(chk, new PointF[] { P(12.6f, 16.6f), P(15f, 19f), P(19.4f, 14.6f) });
+                        }
+                    }
+                }
+                else
+                {
+                    using (Pen pen = new Pen(Color.White, Math.Max(1f, 2.2f * k)))
+                    {
+                        pen.LineJoin = LineJoin.Round;
+                        pen.StartCap = LineCap.Round;
+                        pen.EndCap = LineCap.Round;
+                        g.DrawPath(pen, sh);
+                        g.DrawLines(pen, new PointF[] { P(12.6f, 16.6f), P(15f, 19f), P(19.4f, 14.6f) });
+                    }
+                }
+            }
+        }
+
+        public static bool Write(string exe, string outPath)
+        {
+            List<byte[]> pngs = new List<byte[]>();
+            List<int> sizes = new List<int>();
+            foreach (int s in Sizes)
+            {
+                Bitmap src = ExtractBrowser(exe, s);
+                if (src == null) continue;
+                using (src)
+                using (Bitmap bmp = new Bitmap(s, s, PixelFormat.Format32bppArgb))
+                {
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.CompositingQuality = CompositingQuality.HighQuality;
+                        g.Clear(Color.Transparent);
+                        g.DrawImage(src, new Rectangle(0, 0, s, s));
+                        DrawBadge(g, s);
+                    }
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        bmp.Save(ms, ImageFormat.Png);
+                        pngs.Add(ms.ToArray());
+                        sizes.Add(s);
+                    }
+                }
+            }
+            if (pngs.Count == 0) return false;
+
+            string tmp = outPath + ".tmp-" + System.Diagnostics.Process.GetCurrentProcess().Id.ToString();
+            try
+            {
+                using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (BinaryWriter w = new BinaryWriter(fs))
+                {
+                    w.Write((ushort)0);
+                    w.Write((ushort)1);
+                    w.Write((ushort)pngs.Count);
+                    int offset = 6 + 16 * pngs.Count;
+                    for (int i = 0; i < pngs.Count; i++)
+                    {
+                        int s = sizes[i];
+                        w.Write((byte)(s >= 256 ? 0 : s));
+                        w.Write((byte)(s >= 256 ? 0 : s));
+                        w.Write((byte)0);
+                        w.Write((byte)0);
+                        w.Write((ushort)1);
+                        w.Write((ushort)32);
+                        w.Write((uint)pngs[i].Length);
+                        w.Write((uint)offset);
+                        offset += pngs[i].Length;
+                    }
+                    foreach (byte[] p in pngs) w.Write(p);
+                }
+                if (File.Exists(outPath)) File.Delete(outPath);
+                File.Move(tmp, outPath);
+                return true;
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+    }
+
+    public static class WindowIdentity
+    {
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+
+        [StructLayout(LayoutKind.Explicit, Size = 24)]
+        struct PROPVARIANT { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr p; }
+
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IPropertyStore
+        {
+            [PreserveSig] int GetCount(out uint c);
+            [PreserveSig] int GetAt(uint i, out PROPERTYKEY k);
+            [PreserveSig] int GetValue(ref PROPERTYKEY k, out PROPVARIANT v);
+            [PreserveSig] int SetValue(ref PROPERTYKEY k, ref PROPVARIANT v);
+            [PreserveSig] int Commit();
+        }
+
+        delegate bool EnumProc(IntPtr h, IntPtr l);
+
+        [DllImport("shell32.dll")] static extern int SHGetPropertyStoreForWindow(IntPtr h, ref Guid riid, out IPropertyStore ps);
+        [DllImport("ole32.dll")] static extern int PropVariantClear(ref PROPVARIANT v);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] static extern int GetWindowLong(IntPtr h, int idx);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder sb, int n);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr LoadImageW(IntPtr inst, string name, uint type, int cx, int cy, uint flags);
+        [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] static extern int GetSystemMetrics(int idx);
+        [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
+        [DllImport("user32.dll")] static extern int GetSystemMetricsForDpi(int idx, uint dpi);
+
+        static readonly Guid AppModel = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+        static readonly object Lk = new object();
+        static readonly Dictionary<uint, IntPtr[]> Icons = new Dictionary<uint, IntPtr[]>();
+        static string _icon, _aumid, _cmd, _name;
+        static int _pid;
+        static Thread _thr;
+        static volatile bool _stop;
+
+        public static void Start(int pid, string iconPath, string aumid, string relaunchCommand, string displayName)
+        {
+            lock (Lk)
+            {
+                _pid = pid; _icon = iconPath; _aumid = aumid; _cmd = relaunchCommand; _name = displayName;
+                if (_thr != null) return;
+                _thr = new Thread(Loop);
+                _thr.IsBackground = true;
+                _thr.SetApartmentState(ApartmentState.STA);
+                _thr.Start();
+            }
+        }
+
+        public static void Stop() { _stop = true; }
+
+        public static int ApplyNow() { lock (Lk) { return Scan(); } }
+
+        static void Loop()
+        {
+            int i = 0;
+            while (!_stop)
+            {
+                try { lock (Lk) { Scan(); } } catch { }
+                Thread.Sleep(i < 40 ? 250 : 1000);
+                i++;
+            }
+        }
+
+        static int Scan()
+        {
+            List<IntPtr> list = new List<IntPtr>();
+            EnumWindows(delegate (IntPtr h, IntPtr l)
+            {
+                uint wp;
+                GetWindowThreadProcessId(h, out wp);
+                if (wp == (uint)_pid && IsWindowVisible(h) && GetWindow(h, 4) == IntPtr.Zero)
+                {
+                    int ex = GetWindowLong(h, -20);
+                    if ((ex & 0x80) == 0)
+                    {
+                        StringBuilder sb = new StringBuilder(64);
+                        GetClassNameW(h, sb, 64);
+                        if (sb.ToString() == "Chrome_WidgetWin_1") list.Add(h);
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+            foreach (IntPtr h in list) { try { ApplyTo(h); } catch { } }
+            return list.Count;
+        }
+
+        static void ApplyTo(IntPtr h)
+        {
+            Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+            IPropertyStore ps;
+            if (SHGetPropertyStoreForWindow(h, ref iid, out ps) == 0 && ps != null)
+            {
+                try
+                {
+                    if (GetStr(ps, 5) != _aumid)
+                    {
+                        SetStr(ps, 2, _cmd);
+                        SetStr(ps, 4, _name);
+                        SetStr(ps, 3, _icon + ",0");
+                        SetStr(ps, 5, _aumid);
+                        ps.Commit();
+                    }
+                }
+                finally
+                {
+                    Marshal.ReleaseComObject(ps);
+                }
+            }
+
+            uint dpi = 96;
+            try { dpi = GetDpiForWindow(h); } catch { }
+            if (dpi == 0) dpi = 96;
+            IntPtr[] ic = GetIcons(dpi);
+            if (ic[0] != IntPtr.Zero && SendMessageW(h, 0x7F, (IntPtr)1, IntPtr.Zero) != ic[0]) SendMessageW(h, 0x80, (IntPtr)1, ic[0]);
+            if (ic[1] != IntPtr.Zero && SendMessageW(h, 0x7F, IntPtr.Zero, IntPtr.Zero) != ic[1]) SendMessageW(h, 0x80, IntPtr.Zero, ic[1]);
+        }
+
+        static IntPtr[] GetIcons(uint dpi)
+        {
+            IntPtr[] r;
+            if (Icons.TryGetValue(dpi, out r)) return r;
+            int big, small;
+            try { big = GetSystemMetricsForDpi(11, dpi); small = GetSystemMetricsForDpi(49, dpi); }
+            catch { big = GetSystemMetrics(11); small = GetSystemMetrics(49); }
+            if (big <= 0) big = 32;
+            if (small <= 0) small = 16;
+            r = new IntPtr[2];
+            r[0] = LoadImageW(IntPtr.Zero, _icon, 1, big, big, 0x10);
+            r[1] = LoadImageW(IntPtr.Zero, _icon, 1, small, small, 0x10);
+            Icons[dpi] = r;
+            return r;
+        }
+
+        static string GetStr(IPropertyStore ps, uint id)
+        {
+            PROPERTYKEY k; k.fmtid = AppModel; k.pid = id;
+            PROPVARIANT v;
+            if (ps.GetValue(ref k, out v) != 0) return null;
+            string s = null;
+            if (v.vt == 31 && v.p != IntPtr.Zero) s = Marshal.PtrToStringUni(v.p);
+            PropVariantClear(ref v);
+            return s;
+        }
+
+        static void SetStr(IPropertyStore ps, uint id, string val)
+        {
+            PROPERTYKEY k; k.fmtid = AppModel; k.pid = id;
+            PROPVARIANT v = new PROPVARIANT();
+            v.vt = 31;
+            v.p = Marshal.StringToCoTaskMemUni(val ?? string.Empty);
+            try { ps.SetValue(ref k, ref v); }
+            finally { PropVariantClear(ref v); }
+        }
+
+        public static string ReadAppId(IntPtr h)
+        {
+            Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+            IPropertyStore ps;
+            if (SHGetPropertyStoreForWindow(h, ref iid, out ps) != 0 || ps == null) return null;
+            try { return GetStr(ps, 5) + " | " + GetStr(ps, 3) + " | " + GetStr(ps, 4); }
+            finally { Marshal.ReleaseComObject(ps); }
+        }
+
+        public static IntPtr[] FindWindows(int pid)
+        {
+            lock (Lk)
+            {
+                int old = _pid;
+                _pid = pid;
+                List<IntPtr> list = new List<IntPtr>();
+                EnumWindows(delegate (IntPtr h, IntPtr l)
+                {
+                    uint wp;
+                    GetWindowThreadProcessId(h, out wp);
+                    if (wp == (uint)pid && IsWindowVisible(h) && GetWindow(h, 4) == IntPtr.Zero)
+                    {
+                        StringBuilder sb = new StringBuilder(64);
+                        GetClassNameW(h, sb, 64);
+                        if (sb.ToString() == "Chrome_WidgetWin_1" && (GetWindowLong(h, -20) & 0x80) == 0) list.Add(h);
+                    }
+                    return true;
+                }, IntPtr.Zero);
+                _pid = old;
+                return list.ToArray();
+            }
+        }
+    }
+}
+'@
+}
+
+function Install-AegisWinNativeDll {
+    param([string]$Dir)
+    $src = Get-AegisWinNativeSource
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = ([System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($src)))).Replace('-', '').Substring(0, 12).ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+    $name = "AegisWinNative-$hash.dll"
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    }
+    $dllPath = Join-Path $Dir $name
+    if ((Test-Path -LiteralPath $dllPath -PathType Leaf) -and -not (Test-AegisReparsePoint -Path $dllPath)) {
+        return $dllPath
+    }
+
+    $tmp = Join-Path $Dir ("AegisWinNative-$hash.tmp-$PID.dll")
+    $provider = New-Object Microsoft.CSharp.CSharpCodeProvider
+    try {
+        $cp = New-Object System.CodeDom.Compiler.CompilerParameters
+        [void]$cp.ReferencedAssemblies.Add('System.dll')
+        [void]$cp.ReferencedAssemblies.Add('System.Drawing.dll')
+        $cp.GenerateInMemory = $false
+        $cp.GenerateExecutable = $false
+        $cp.IncludeDebugInformation = $false
+        $cp.CompilerOptions = '/optimize+'
+        $cp.OutputAssembly = $tmp
+        $res = $provider.CompileAssemblyFromSource($cp, $src)
+        if ($res.Errors.HasErrors) {
+            $msg = (@($res.Errors | Where-Object { -not $_.IsWarning } | ForEach-Object { $_.ToString() }) -join '; ')
+            throw "AegisWinNative compile failed: $msg"
+        }
+    } finally {
+        $provider.Dispose()
+    }
+
+    try {
+        if (Test-Path -LiteralPath $dllPath) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        } else {
+            Move-Item -LiteralPath $tmp -Destination $dllPath -Force
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+
+    # Clean older versions (files still loaded by a running BrowserGuard stay until next run)
+    Get-ChildItem -LiteralPath $Dir -Filter 'AegisWinNative-*' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne $name } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    return $dllPath
+}
+
+function Import-AegisWinNative {
+    param([string]$Dir)
+    $dll = Install-AegisWinNativeDll -Dir $Dir
+    if (-not ('AegisWinNative.BadgeIcon' -as [type])) {
+        [void][System.Reflection.Assembly]::LoadFile($dll)
+    }
+    return $dll
+}
+
+function Write-AegisBrowserBadgeIcon {
+    # Writes runtime\aegis-browser.ico: the installed browser icon with the Aegis shield badge (bottom-right).
+    param([string]$BrowserExe, [string]$Path)
+    try {
+        if ([string]::IsNullOrWhiteSpace($BrowserExe) -or -not (Test-Path -LiteralPath $BrowserExe -PathType Leaf)) { return $false }
+        if ((Test-Path -LiteralPath $Path) -and (Test-AegisReparsePoint -Path $Path)) { return $false }
+        [void](Import-AegisWinNative -Dir (Split-Path -Parent $Path))
+        return [bool][AegisWinNative.BadgeIcon]::Write($BrowserExe, $Path)
+    } catch {
+        return $false
+    }
+}
+
+function Get-AegisBrowserShortcutIconLocation {
+    # Returns "<runtime>\aegis-browser.ico,0" when the badged icon could be written, otherwise the browser exe icon.
+    param($BrowserInfo, [string]$RuntimeDir)
+    $icoPath = Join-Path $RuntimeDir 'aegis-browser.ico'
+    if (Write-AegisBrowserBadgeIcon -BrowserExe $BrowserInfo.ExePath -Path $icoPath) {
+        return "$icoPath,0"
+    }
+    return "$($BrowserInfo.ExePath),0"
 }
