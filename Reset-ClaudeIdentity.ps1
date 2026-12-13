@@ -38,6 +38,7 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
 
 # Shared console UI (colors, glyphs, language). A minimal fallback keeps this script
 # usable on its own if the lib folder is missing.

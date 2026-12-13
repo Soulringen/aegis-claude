@@ -86,10 +86,15 @@ function Find-AegisCliTargets {
 }
 
 function Get-AegisMsixClaudePackages {
+    $prevProg = $global:ProgressPreference
+    $global:ProgressPreference = 'SilentlyContinue'
     try {
         return @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*Claude*' -or $_.Publisher -like '*Anthropic*' })
     } catch {
         return @()
+    } finally {
+        $global:ProgressPreference = $prevProg
+        if (Get-Command Clear-AegisHostProgress -ErrorAction SilentlyContinue) { Clear-AegisHostProgress }
     }
 }
 
@@ -357,6 +362,8 @@ function Remove-AegisMsixClaudePackages {
         return [PSCustomObject]@{ Ok = $true; Removed = 0; Error = '' }
     }
     $removed = 0
+    $prevProg = $global:ProgressPreference
+    $global:ProgressPreference = 'SilentlyContinue'
     try {
         Stop-AegisClaudeDesktopProcesses
         foreach ($pk in $pkgs) {
@@ -367,6 +374,9 @@ function Remove-AegisMsixClaudePackages {
         return [PSCustomObject]@{ Ok = ($left.Count -eq 0); Removed = $removed; Error = '' }
     } catch {
         return [PSCustomObject]@{ Ok = $false; Removed = $removed; Error = $_.Exception.Message }
+    } finally {
+        $global:ProgressPreference = $prevProg
+        if (Get-Command Clear-AegisHostProgress -ErrorAction SilentlyContinue) { Clear-AegisHostProgress }
     }
 }
 

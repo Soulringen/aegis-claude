@@ -62,7 +62,28 @@ function Get-AegisGlyph {
     return ' '
 }
 
+function Clear-AegisHostProgress {
+    # Clears any stuck PowerShell 5.1 ConsoleHost ProgressPane banner (e.g. from Appx cmdlets like
+    # Remove-AppxPackage that fail to emit ProgressRecordType::Completed).
+    try {
+        $ui = $Host.UI
+        if ($null -ne $ui) {
+            $extField = $ui.GetType().GetField('externalUI', [System.Reflection.BindingFlags]'NonPublic,Instance')
+            if ($null -ne $extField) {
+                $ext = $extField.GetValue($ui)
+                if ($null -ne $ext) {
+                    $rm = $ext.GetType().GetMethod('ResetProgress', [System.Reflection.BindingFlags]'NonPublic,Public,Instance')
+                    if ($null -ne $rm) { [void]$rm.Invoke($ext, $null) }
+                }
+            }
+        }
+    } catch {
+    }
+}
+
 function Initialize-AegisConsole {
+    $global:ProgressPreference = 'SilentlyContinue'
+    Clear-AegisHostProgress
     try {
         [Console]::InputEncoding = [System.Text.Encoding]::UTF8
         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -670,6 +691,7 @@ function Read-AegisMenuChoice {
         while ($true) {
             $width = Get-AegisConsoleWidth
             if ($needFull -or $width -ne $lastWidth) {
+                Clear-AegisHostProgress
                 try { Clear-Host } catch { Write-Host "`n`n" }
                 if ($null -ne $RenderDashboard) { & $RenderDashboard }
                 Write-Host ''

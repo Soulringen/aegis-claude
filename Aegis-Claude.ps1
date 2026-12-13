@@ -44,6 +44,7 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
 
 $libRoot = Join-Path $PSScriptRoot 'lib'
 . (Join-Path $libRoot 'ConsoleUI.ps1')

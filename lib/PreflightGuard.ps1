@@ -28,6 +28,7 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 
 $BlockedCountries = @('RU', 'BY', 'CN', 'IR', 'KP', 'SY', 'CU')
 
