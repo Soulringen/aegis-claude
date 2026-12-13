@@ -284,8 +284,8 @@ if ($App -eq 'Claude Desktop') {
         Show-BlockAndExit `
             -ReasonRu 'Установлена версия Claude Desktop из Microsoft Store (MSIX) — в Windows она обходит изоляцию часового пояса и раскрывает системный пояс ОС.' `
             -ReasonEn 'The Microsoft Store (MSIX) version of Claude Desktop is installed — on Windows it bypasses timezone isolation and exposes your OS timezone.' `
-            -ActionRu 'Удалите Claude из Microsoft Store (или через пункт [2] в Aegis Claude) и скачайте обычный установщик с https://claude.ai/download (либо работайте через ярлык Claude Web).' `
-            -ActionEn 'Uninstall Claude from Microsoft Store (or via option [2] in Aegis Claude) and download the standard installer from https://claude.ai/download (or use Claude Web).'
+            -ActionRu 'Удалите Claude из Microsoft Store (или через пункт [2] в Aegis Claude) и установите классическую версию Anthropic через пункт [2] или [3] в Aegis Claude (новый установщик с claude.ai/download снова ставит версию Microsoft Store), либо работайте через ярлык Claude Web.' `
+            -ActionEn 'Uninstall Claude from Microsoft Store (or via option [2] in Aegis Claude) and install the classic Anthropic build via option [2] or [3] in Aegis Claude (the new claude.ai/download installer puts the Store version again), or use Claude Web.'
     }
 }
 

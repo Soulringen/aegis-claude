@@ -380,6 +380,127 @@ function Remove-AegisMsixClaudePackages {
     }
 }
 
+function Format-AegisMegabytes {
+    param([double]$Bytes)
+    return ('{0:N0}' -f ($Bytes / 1MB)).Replace([char]0x00A0, ' ')
+}
+
+function Invoke-AegisFileDownload {
+    # Resumable large-file download through the verified route with a live progress line.
+    # curl aborts a stalled transfer (<1 KB/s for 90 s) and the next attempt resumes with --continue-at.
+    param(
+        [string]$Url,
+        [string]$OutFile,
+        [ValidateSet('system', 'direct')]
+        [string]$RouteMode = 'direct',
+        $SysProxy = $null,
+        [int]$MaxAttempts = 3,
+        [int]$AttemptSeconds = 1800
+    )
+    $common = @('-q', '--silent', '--show-error', '--fail', '--location', '--max-redirs', '5',
+        '--proto', '=https', '--tlsv1.2', '--ssl-revoke-best-effort', '--user-agent', 'AegisClaude/2.0')
+
+    # Expected size from the final redirect target (best effort)
+    $total = [long]0
+    $head = Invoke-AegisCurl -Arguments ($common + @('--head', '--connect-timeout', '15', '--max-time', '40', '--url', $Url)) -RouteMode $RouteMode -SysProxy $SysProxy -TimeoutMs 45000
+    if ($head.Ok) {
+        $lens = [regex]::Matches([string]$head.Output, '(?im)^content-length:\s*(\d+)')
+        if ($lens.Count -gt 0) { [void][long]::TryParse($lens[$lens.Count - 1].Groups[1].Value, [ref]$total) }
+    }
+
+    $interactive = Test-InteractiveConsole
+    $lastErr = ''
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $resume = (Test-Path -LiteralPath $OutFile -PathType Leaf) -and ((Get-Item -LiteralPath $OutFile -Force).Length -gt 0)
+        $dlArgs = $common + @('--connect-timeout', '20', '--max-time', [string]$AttemptSeconds,
+            '--speed-limit', '1024', '--speed-time', '90', '--output', $OutFile)
+        if ($resume) { $dlArgs += @('--continue-at', '-') }
+        $dlArgs += @('--url', $Url)
+
+        $psi = New-AegisCurlStartInfo -Arguments $dlArgs -RouteMode $RouteMode -SysProxy $SysProxy
+        if ($null -eq $psi) { return [PSCustomObject]@{ Ok = $false; Error = 'curl_missing'; Bytes = 0; Total = $total } }
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $samples = New-Object System.Collections.Generic.Queue[object]
+        $hardDeadline = [DateTime]::UtcNow.AddSeconds($AttemptSeconds + 30)
+        while (-not $proc.WaitForExit(500)) {
+            if ([DateTime]::UtcNow -gt $hardDeadline) { try { $proc.Kill() } catch {}; break }
+            if (-not $interactive) { continue }
+            $cur = [long]0
+            try { if (Test-Path -LiteralPath $OutFile) { $cur = (Get-Item -LiteralPath $OutFile -Force).Length } } catch {}
+            $now = [DateTime]::UtcNow
+            $samples.Enqueue(@($now, $cur))
+            while ($samples.Count -gt 12) { [void]$samples.Dequeue() }
+            $first = $samples.Peek()
+            $dt = ($now - [DateTime]$first[0]).TotalSeconds
+            $speed = if ($dt -gt 0.5) { [double]($cur - [long]$first[1]) / $dt } else { 0 }
+            $line = '    ' + (Format-AegisMegabytes $cur)
+            if ($total -gt 0) {
+                $pct = [Math]::Min(100, [Math]::Floor(100.0 * $cur / $total))
+                $line += " / $(Format-AegisMegabytes $total) $(Select-Text 'МБ' 'MB') ($pct%)"
+            } else {
+                $line += ' ' + (Select-Text 'МБ' 'MB')
+            }
+            if ($speed -gt 0) {
+                $line += ('  ·  {0:N1} {1}' -f ($speed / 1MB), (Select-Text 'МБ/с' 'MB/s'))
+                if ($total -gt $cur) {
+                    $eta = [Math]::Ceiling(($total - $cur) / $speed / 60)
+                    $line += '  ·  ' + (Select-Text "осталось ~$eta мин" "~$eta min left")
+                }
+            }
+            try { Write-Host ("`r" + $line.PadRight(78)) -NoNewline -ForegroundColor DarkGray } catch {}
+        }
+        $proc.WaitForExit()
+        if ($interactive) { try { Write-Host '' } catch {} }
+        $stderr = ''
+        try { $stderr = ([string]$errTask.GetAwaiter().GetResult()).Trim() } catch {}
+        try { [void]$outTask.GetAwaiter().GetResult() } catch {}
+
+        $size = [long]0
+        if (Test-Path -LiteralPath $OutFile -PathType Leaf) { $size = (Get-Item -LiteralPath $OutFile -Force).Length }
+        if ($proc.ExitCode -eq 0 -and $size -gt 0 -and ($total -le 0 -or $size -eq $total)) {
+            return [PSCustomObject]@{ Ok = $true; Error = ''; Bytes = $size; Total = $total }
+        }
+        # HTTP 416 on resume means the file is already complete
+        if ($total -gt 0 -and $size -eq $total) {
+            return [PSCustomObject]@{ Ok = $true; Error = ''; Bytes = $size; Total = $total }
+        }
+        if ($total -gt 0 -and $size -gt $total) {
+            Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+        }
+        # Exit 33: the server refused the byte range, so the next attempt restarts from zero
+        if ($proc.ExitCode -eq 33) {
+            Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+        }
+        $lastErr = if (-not [string]::IsNullOrWhiteSpace($stderr)) { $stderr } else { "curl_exit_$($proc.ExitCode)" }
+        if ($attempt -lt $MaxAttempts -and $interactive) {
+            Write-AegisStep (Select-Text "Соединение прервалось ($lastErr) — продолжаю загрузку с места остановки ($($attempt + 1)/$MaxAttempts)…" "Connection dropped ($lastErr) — resuming download ($($attempt + 1)/$MaxAttempts)…")
+        }
+    }
+    return [PSCustomObject]@{ Ok = $false; Error = $lastErr; Bytes = 0; Total = $total }
+}
+
+function Test-AegisSquirrelInstaller {
+    # The classic Claude Desktop installer is a Squirrel Setup.exe; the 8 MB claude.ai/download
+    # bootstrapper installs the MSIX package instead and must never be executed by Aegis.
+    param([string]$Path)
+    try {
+        $fs = [System.IO.File]::OpenRead($Path)
+        try {
+            $len = [int][Math]::Min($fs.Length, 1048576)
+            $buf = New-Object byte[] $len
+            [void]$fs.Read($buf, 0, $len)
+        } finally {
+            $fs.Dispose()
+        }
+        $u16 = [System.Text.Encoding]::Unicode.GetString($buf)
+        return ($u16.Contains('SquirrelSetup.log') -and $u16.Contains('Update.exe'))
+    } catch {
+        return $false
+    }
+}
+
 function Install-AegisStandardClaudeDesktop {
     param(
         [ValidateSet('system', 'direct')]
@@ -401,24 +522,22 @@ function Install-AegisStandardClaudeDesktop {
 
         if ([string]::IsNullOrWhiteSpace($MockInstallerPath)) {
             if ($null -ne $OnStep) {
-                & $OnStep (Select-Text 'Скачивание официального установщика Claude Desktop через прокси (~130 МБ, подождите 20–60 с)…' 'Downloading the official Claude Desktop installer via proxy (~130 MB, please wait 20–60 s)…')
+                & $OnStep (Select-Text 'Скачивание официального классического установщика Claude Desktop через прокси (~300 МБ, на медленном прокси до 10–15 минут)…' 'Downloading the official classic Claude Desktop installer via proxy (~300 MB, up to 10–15 minutes on a slow proxy)…')
             }
-            $curlArgs = @(
-                '-q', '--silent', '--show-error', '--fail', '--location', '--max-redirs', '5',
-                '--proto', '=https', '--tlsv1.2', '--ssl-revoke-best-effort',
-                '--connect-timeout', '15', '--max-time', '300',
-                '--user-agent', 'AegisClaude/2.0',
-                '--output', $setupExe,
-                '--url', $downloadUrl
-            )
-            $dl = Invoke-AegisCurl -Arguments $curlArgs -RouteMode $RouteMode -SysProxy $SysProxy -TimeoutMs 315000
+            $dl = Invoke-AegisFileDownload -Url $downloadUrl -OutFile $setupExe -RouteMode $RouteMode -SysProxy $SysProxy
             if (-not $dl.Ok -or -not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
-                $errDetail = if (-not [string]::IsNullOrWhiteSpace($dl.Error)) { $dl.Error } else { "curl_exit_$($dl.ExitCode)" }
-                return [PSCustomObject]@{ Ok = $false; Error = (Select-Text "Не удалось скачать установщик ($errDetail)" "Download failed ($errDetail)"); ExePath = '' }
+                return [PSCustomObject]@{ Ok = $false; Error = (Select-Text "Не удалось скачать установщик ($($dl.Error))" "Download failed ($($dl.Error))"); ExePath = '' }
             }
             $fi = Get-Item -LiteralPath $setupExe -Force
-            if ($fi.Length -lt 15728640 -or $fi.Length -gt 629145600) {
+            if ($fi.Length -lt 62914560 -or $fi.Length -gt 1073741824) {
                 return [PSCustomObject]@{ Ok = $false; Error = (Select-Text "Некорректный размер скачанного файла ($($fi.Length) байт)" "Unexpected installer file size ($($fi.Length) bytes)"); ExePath = '' }
+            }
+            if (-not (Test-AegisSquirrelInstaller -Path $setupExe)) {
+                return [PSCustomObject]@{
+                    Ok      = $false
+                    Error   = (Select-Text 'Anthropic отдал установщик нового формата (Microsoft Store / MSIX) вместо классического — установка остановлена, чтобы не поставить незащищённую версию' 'Anthropic served a new-format (MSIX) installer instead of the classic one — installation stopped to avoid an unprotected version')
+                    ExePath = ''
+                }
             }
         }
 
@@ -428,9 +547,10 @@ function Install-AegisStandardClaudeDesktop {
         $sig = Get-AuthenticodeSignature -LiteralPath $setupExe -ErrorAction Stop
         $subj = if ($null -ne $sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }
         if ($sig.Status -ne 'Valid' -or $subj -notmatch '(?i)Anthropic') {
+            $sigWhy = if ($sig.Status -ne 'Valid') { [string]$sig.Status } else { Select-Text 'подписан не Anthropic' 'not signed by Anthropic' }
             return [PSCustomObject]@{
                 Ok      = $false
-                Error   = (Select-Text "Цифровая подпись установщика не прошла проверку ($($sig.Status))" "Installer digital signature check failed ($($sig.Status))")
+                Error   = (Select-Text "Цифровая подпись установщика не прошла проверку ($sigWhy)" "Installer digital signature check failed ($sigWhy)")
                 ExePath = ''
             }
         }
@@ -439,13 +559,27 @@ function Install-AegisStandardClaudeDesktop {
             & $OnStep (Select-Text 'Тихая установка Claude Desktop без незащищённого первого запуска…' 'Installing Claude Desktop silently without an unprotected first-run launch…')
         }
         $instProc = Start-Process -FilePath $setupExe -ArgumentList @('-s') -WindowStyle Hidden -PassThru -ErrorAction Stop
-        if (-not $instProc.WaitForExit(180000)) {
+        if (-not $instProc.WaitForExit(300000)) {
             try { $instProc.Kill() } catch {}
-            return [PSCustomObject]@{ Ok = $false; Error = (Select-Text 'Превышено время ожидания установщика (180 с)' 'Installer timed out (180 s)'); ExePath = '' }
+            return [PSCustomObject]@{ Ok = $false; Error = (Select-Text 'Превышено время ожидания установщика (5 мин)' 'Installer timed out (5 min)'); ExePath = '' }
         }
         if ($instProc.ExitCode -ne 0) {
             return [PSCustomObject]@{ Ok = $false; Error = (Select-Text "Установщик завершился с кодом $($instProc.ExitCode)" "Installer exited with code $($instProc.ExitCode)"); ExePath = '' }
         }
+
+        # From an elevated console Squirrel Setup.exe re-launches itself non-elevated via Explorer and exits
+        # at once, so wait for the real install (Update.exe) to finish instead of trusting the first exit.
+        $installDeadline = [DateTime]::UtcNow.AddSeconds(300)
+        $installedDesk = Find-AegisClaudeDesktop
+        while ([DateTime]::UtcNow -lt $installDeadline) {
+            $busy = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+                ([string]$_.ExecutablePath -like "$tmpDir\*") -or ([string]$_.ExecutablePath -like '*\AnthropicClaude\Update.exe') -or ([string]$_.ExecutablePath -like '*\SquirrelTemp\*')
+            })
+            $installedDesk = Find-AegisClaudeDesktop
+            if ($installedDesk.Installed -and $busy.Count -eq 0) { break }
+            Start-Sleep -Milliseconds 1000
+        }
+        Start-Sleep -Milliseconds 1500
 
         # Guarantee zero unprotected post-install window, strip fresh first-run IDs, disable Windows Run autostart & plain shortcut
         Stop-AegisClaudeDesktopProcesses
@@ -460,6 +594,9 @@ function Install-AegisStandardClaudeDesktop {
         [void](Remove-AegisUnprotectedDesktopShortcuts)
 
         $installedDesk = Find-AegisClaudeDesktop
+        if ($installedDesk.BlockedStore) {
+            return [PSCustomObject]@{ Ok = $false; Error = (Select-Text 'После установки обнаружен пакет Microsoft Store (MSIX) — удалите его через пункт [2]' 'A Microsoft Store (MSIX) package appeared after install — remove it via option [2]'); ExePath = '' }
+        }
         if (-not $installedDesk.Installed) {
             return [PSCustomObject]@{ Ok = $false; Error = (Select-Text 'Установка завершилась, но исполняемый файл в %LOCALAPPDATA%\AnthropicClaude не найден' 'Installation finished, but %LOCALAPPDATA%\AnthropicClaude\claude.exe was not found'); ExePath = '' }
         }
@@ -1161,8 +1298,8 @@ function Start-AegisProtectedDesktop {
     $desktopInfo = Find-AegisClaudeDesktop
     if ($desktopInfo.BlockedStore) {
         $msg = Select-Text `
-            'Версия Claude Desktop из Microsoft Store заблокирована защитой Aegis: в Windows она не изолирует системный часовой пояс. Удалите пакет Microsoft Store и скачайте обычный установщик с https://claude.ai/download' `
-            'The Microsoft Store version of Claude Desktop is blocked by Aegis: on Windows it cannot isolate your OS timezone. Uninstall the Store package and download the standard installer from https://claude.ai/download'
+            'Версия Claude Desktop из Microsoft Store заблокирована защитой Aegis: в Windows она не изолирует системный часовой пояс. Запустите пункт [2] в Aegis Claude: он удалит пакет Microsoft Store и поставит классическую версию Anthropic (новый установщик с claude.ai/download снова ставит версию Store)' `
+            'The Microsoft Store version of Claude Desktop is blocked by Aegis: on Windows it cannot isolate your OS timezone. Run option [2] in Aegis Claude: it removes the Store package and installs the classic Anthropic build (the new claude.ai/download installer puts the Store version again)'
         return [PSCustomObject]@{ Ok = $false; Mode = 'msix_blocked'; Blocked = $true; MsixBlocked = $true; Message = $msg; Path = '' }
     }
     if (-not $desktopInfo.Installed) {

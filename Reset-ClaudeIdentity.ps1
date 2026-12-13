@@ -617,7 +617,7 @@ try {
     if ($msixPreview.Count -gt 0) {
         Write-Host ''
         Write-AegisBadge -Status 'err' -Label 'Claude Desktop' -Detail (
-            Select-Text 'Обнаружена запрещённая версия из Microsoft Store — удалите её в пункте [2] и скачайте с claude.ai/download' 'Blocked Microsoft Store version detected — remove it in option [2] and install from claude.ai/download'
+            Select-Text 'Обнаружена запрещённая версия из Microsoft Store — замените её через пункт [2] в меню Aegis' 'Blocked Microsoft Store version detected — replace it via option [2] in the Aegis menu'
         )
     }
 } catch {}
@@ -740,8 +740,8 @@ if ($msixStillInstalled) {
     Write-Host ''
     Write-AegisNote (
         Select-Text `
-            'Внимание: на ПК установлена версия Claude Desktop из Microsoft Store — она не изолирует часовой пояс Windows и заблокирована в Aegis. Удалите её (через пункт [2] в меню Aegis или Параметры Windows → Приложения) и скачайте обычную версию с https://claude.ai/download' `
-            'Warning: the Microsoft Store version of Claude Desktop is installed — it cannot isolate your Windows timezone and is blocked by Aegis. Uninstall it (via option [2] in Aegis or Windows Settings → Apps) and install from https://claude.ai/download'
+            'Внимание: на ПК установлена версия Claude Desktop из Microsoft Store — она не изолирует часовой пояс Windows и заблокирована в Aegis. Запустите пункт [2] в меню Aegis: он удалит её и сразу поставит классическую версию Anthropic. Не скачивайте Claude с claude.ai/download — новый установщик снова ставит версию Store.' `
+            'Warning: the Microsoft Store version of Claude Desktop is installed — it cannot isolate your Windows timezone and is blocked by Aegis. Run option [2] in the Aegis menu: it removes it and installs the classic Anthropic build. Do not download Claude from claude.ai/download — the new installer puts the Store version again.'
     ) 'warn' 'warn'
 }
 

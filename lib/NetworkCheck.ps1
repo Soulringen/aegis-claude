@@ -1,18 +1,16 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version 2.0
 
-function Invoke-AegisCurl {
+function New-AegisCurlStartInfo {
+    # Shared curl.exe ProcessStartInfo with the route-specific proxy environment.
     param(
         [string[]]$Arguments,
         [ValidateSet('system', 'direct')]
         [string]$RouteMode = 'system',
-        $SysProxy = $null,
-        [int]$TimeoutMs = 13000
+        $SysProxy = $null
     )
     $curlExe = Join-Path $env:SystemRoot 'System32\curl.exe'
-    if (-not (Test-Path -LiteralPath $curlExe -PathType Leaf)) {
-        return [PSCustomObject]@{ Ok = $false; ExitCode = -1; Output = ''; Error = 'curl_missing' }
-    }
+    if (-not (Test-Path -LiteralPath $curlExe -PathType Leaf)) { return $null }
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $curlExe
@@ -49,6 +47,21 @@ function Invoke-AegisCurl {
             }
             $psi.EnvironmentVariables['NO_PROXY'] = '127.0.0.1,localhost,::1'
         }
+    }
+    return $psi
+}
+
+function Invoke-AegisCurl {
+    param(
+        [string[]]$Arguments,
+        [ValidateSet('system', 'direct')]
+        [string]$RouteMode = 'system',
+        $SysProxy = $null,
+        [int]$TimeoutMs = 13000
+    )
+    $psi = New-AegisCurlStartInfo -Arguments $Arguments -RouteMode $RouteMode -SysProxy $SysProxy
+    if ($null -eq $psi) {
+        return [PSCustomObject]@{ Ok = $false; ExitCode = -1; Output = ''; Error = 'curl_missing' }
     }
 
     try {

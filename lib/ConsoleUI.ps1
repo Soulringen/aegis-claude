@@ -515,8 +515,8 @@ function Get-AegisLeakText {
 function Get-AegisInstallKindText {
     param([string]$Kind)
     switch ($Kind) {
-        'squirrel'     { return (Select-Text 'стандартная версия с сайта' 'standard web installer') }
-        'squirrel_app' { return (Select-Text 'стандартная версия с сайта' 'standard web installer') }
+        'squirrel'     { return (Select-Text 'классическая версия Anthropic' 'classic Anthropic build') }
+        'squirrel_app' { return (Select-Text 'классическая версия Anthropic' 'classic Anthropic build') }
         'msix_blocked' { return 'Microsoft Store' }
         'msix_exe'     { return 'Microsoft Store' }
         'msix_shell'   { return 'Microsoft Store' }

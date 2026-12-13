@@ -34,6 +34,7 @@ param(
     [switch]$DesktopShortcut,
     [switch]$BrowserShortcut,
     [switch]$ReplaceStoreDesktop,
+    [switch]$InstallDesktop,
     [switch]$RepairTime,
     [switch]$Apply,
     [switch]$Force,
@@ -296,7 +297,7 @@ function Show-AegisLocalAudit {
         Add-AegisAdvice -Severity 'err' `
             -ProblemRu 'Установлена опасная версия Claude Desktop из Microsoft Store (MSIX) — она раскрывает системный часовой пояс Windows' `
             -ProblemEn 'The unsafe Microsoft Store (MSIX) version of Claude Desktop is installed — it exposes your Windows timezone' `
-            -ActionRu 'Выберите пункт [2] — скрипт удалит версию Store, скачает обычную с сайта и установит её с защитой Aegis' `
+            -ActionRu 'Выберите пункт [2] — скрипт удалит версию Store, скачает классическую версию Anthropic и установит её с защитой Aegis' `
             -ActionEn 'Choose option [2] — the script will remove the Store package, download the standard version, and protect it'
     } elseif ($desk.Installed) {
         $launcherReady = (-not [string]::IsNullOrWhiteSpace($rt.DesktopLauncher))
@@ -318,7 +319,7 @@ function Show-AegisLocalAudit {
                 -ActionEn 'Run option [2] to disable unprotected Windows startup launch'
         }
     } else {
-        Write-AegisBadge -Status 'muted' -Label 'Claude Desktop' -Detail (Select-Text 'Не установлен (поддерживается только версия с claude.ai/download)' 'Not installed (only the claude.ai/download installer is supported)')
+        Write-AegisBadge -Status 'muted' -Label 'Claude Desktop' -Detail (Select-Text 'Не установлен — установите через пункт [2] (классическая версия Anthropic; новый установщик с claude.ai/download ставит версию Microsoft Store)' 'Not installed — install via option [2] (classic Anthropic build; the new claude.ai/download installer puts the Microsoft Store version)')
     }
 
     $nt = Get-AegisNetworkTimeStatus -ObservedCountry $ObservedCountry
@@ -552,14 +553,20 @@ function Invoke-ActionRepair {
     if ($deskInfo.BlockedStore) {
         Write-AegisBadge -Status 'err' -Label (Select-Text 'Защита Desktop' 'Desktop guard') -Detail (
             Select-Text `
-                'Обнаружена опасная версия из Microsoft Store — будет предложена замена на защищённую версию с сайта' `
-                'Unsafe Microsoft Store version detected — automatic replacement with the protected web version is available'
+                'Обнаружена опасная версия из Microsoft Store — будет предложена замена на классическую версию Anthropic с защитой' `
+                'Unsafe Microsoft Store version detected — automatic replacement with the protected classic Anthropic build is available'
         )
     } elseif ($deskInfo.Installed) {
         Write-AegisBadge -Status 'active' -Label (Select-Text 'Защита Desktop' 'Desktop guard') -Detail (
             Select-Text `
                 "Защищённый запуск Claude Desktop (Kill-Switch + TZ=$($netRep.RecommendedTimezone) + отключение автозапуска с ОС)" `
                 "Protected Claude Desktop launch (Kill-Switch + TZ=$($netRep.RecommendedTimezone) + disable OS auto-start)"
+        )
+    } else {
+        Write-AegisBadge -Status 'info' -Label (Select-Text 'Защита Desktop' 'Desktop guard') -Detail (
+            Select-Text `
+                'Claude Desktop не установлен — можно сразу поставить классическую версию Anthropic с защитой Aegis' `
+                'Claude Desktop is not installed — the classic Anthropic build can be installed with Aegis protection'
         )
     }
     if ($brInfo.Found) {
@@ -583,6 +590,7 @@ function Invoke-ActionRepair {
     $makeShortcut = [bool]$DesktopShortcut
     $makeBrowserShortcut = [bool]$BrowserShortcut
     $doReplaceStore = [bool]$ReplaceStoreDesktop
+    $doInstallDesktop = [bool]$InstallDesktop
     $fixNtp = [bool]$RepairTime
 
     if ($InteractiveMode -and -not $Apply) {
@@ -603,13 +611,13 @@ function Invoke-ActionRepair {
             ) 'warn' 'warn'
             if ($netRep.RouteVerified) {
                 $doReplaceStore = Read-AegisConfirm `
-                    -PromptRu 'Удалить версию Microsoft Store, автоматически скачать официальную версию с сайта и установить сразу с защитой Aegis (настройки MCP и чаты сохранятся)?' `
-                    -PromptEn 'Remove the Microsoft Store version, download the official web version, and install it with Aegis protection (MCP settings & chats kept)?' `
+                    -PromptRu 'Удалить версию Microsoft Store, автоматически скачать официальную классическую версию Anthropic (~300 МБ) и установить сразу с защитой Aegis (настройки MCP и чаты сохранятся)?' `
+                    -PromptEn 'Remove the Microsoft Store version, download the official classic Anthropic build (~300 MB), and install it with Aegis protection (MCP settings & chats kept)?' `
                     -DefaultYes $true
                 if ($doReplaceStore) { $makeShortcut = $true }
             } else {
                 $rmOnly = Read-AegisConfirm `
-                    -PromptRu 'Прокси сейчас недоступен для скачивания с сайта. Удалить опасный пакет Microsoft Store сейчас (затем включите FlClash и повторите [2])?' `
+                    -PromptRu 'Прокси сейчас недоступен для скачивания установщика. Удалить опасный пакет Microsoft Store сейчас (затем включите FlClash и повторите [2])?' `
                     -PromptEn 'Proxy is currently unreachable for downloading. Remove the unsafe Microsoft Store package now (then enable FlClash and re-run [2])?' `
                     -DefaultYes $true
                 if ($rmOnly) {
@@ -622,6 +630,13 @@ function Invoke-ActionRepair {
                 }
             }
         }
+        if (-not $doReplaceStore -and -not $deskInfo.Installed -and -not $deskInfo.BlockedStore -and $netRep.RouteVerified -and -not $doInstallDesktop) {
+            $doInstallDesktop = Read-AegisConfirm `
+                -PromptRu 'Установить Claude Desktop? Будет скачана официальная классическая версия Anthropic (~300 МБ) и установлена сразу с защитой Aegis' `
+                -PromptEn 'Install Claude Desktop? The official classic Anthropic build (~300 MB) will be downloaded and installed with Aegis protection' `
+                -DefaultYes $false
+        }
+        if ($doInstallDesktop) { $makeShortcut = $true }
         if (-not $doReplaceStore -and $deskInfo.Installed -and -not $makeShortcut) {
             $makeShortcut = Read-AegisConfirm `
                 -PromptRu 'Создать защищённый ярлык «Claude (Aegis Protected)» на Рабочем столе (обычный незащищённый ярлык будет убран)?' `
@@ -649,15 +664,28 @@ function Invoke-ActionRepair {
     # Transactional execution
     $sysPxNow = Get-AegisSystemProxy
     if ($doReplaceStore -and $deskInfo.BlockedStore -and $netRep.RouteVerified) {
-        Write-AegisSection (Select-Text 'Замена версии Microsoft Store на защищённую версию с сайта' 'Replacing Microsoft Store Version with Protected Web Install')
+        Write-AegisSection (Select-Text 'Замена версии Microsoft Store на классическую версию Anthropic' 'Replacing the Microsoft Store version with the classic Anthropic build')
         $migRes = Invoke-AegisStoreToWebMigration -RouteMode $netRep.SelectedRoute -SysProxy $sysPxNow -OnStep $stepCb
         if ($migRes.Ok) {
             Write-AegisBadge -Status 'ok' -Label 'Claude Desktop' -Detail (
-                Select-Text "Версия с сайта установлена и очищена от незащищённого автостарта ($($migRes.ExePath))" "Standard web version installed & hardened ($($migRes.ExePath))"
+                Select-Text "Классическая версия установлена и очищена от незащищённого автостарта ($($migRes.ExePath))" "Classic build installed & hardened ($($migRes.ExePath))"
             )
             $makeShortcut = $true
         } else {
             Write-AegisBadge -Status 'err' -Label 'Claude Desktop' -Detail $migRes.Error
+        }
+    }
+
+    if ($doInstallDesktop -and -not $deskInfo.Installed -and -not $deskInfo.BlockedStore -and $netRep.RouteVerified) {
+        Write-AegisSection (Select-Text 'Установка Claude Desktop с защитой Aegis' 'Installing Claude Desktop with Aegis protection')
+        $instRes = Install-AegisStandardClaudeDesktop -RouteMode $netRep.SelectedRoute -SysProxy $sysPxNow -OnStep $stepCb
+        if ($instRes.Ok) {
+            Write-AegisBadge -Status 'ok' -Label 'Claude Desktop' -Detail (
+                Select-Text "Классическая версия установлена без незащищённого первого запуска ($($instRes.ExePath))" "Classic build installed without an unprotected first run ($($instRes.ExePath))"
+            )
+            $makeShortcut = $true
+        } else {
+            Write-AegisBadge -Status 'err' -Label 'Claude Desktop' -Detail $instRes.Error
         }
     }
 
@@ -822,10 +850,10 @@ function Invoke-ActionLaunchDesktop {
                 'В Windows приложения из Microsoft Store (MSIX) запускаются через системный активатор и всегда раскрывают реальный часовой пояс ОС.' `
                 'On Windows, Microsoft Store (MSIX) apps activate via the OS broker and always expose the real system timezone.'
         ) 'warn' 'warn'
-        if (Test-InteractiveConsole -and -not $LaunchDesktop) {
+        if ((Test-InteractiveConsole) -and -not $LaunchDesktop) {
             $replaceNow = Read-AegisConfirm `
-                -PromptRu 'Удалить версию Microsoft Store, автоматически скачать официальную версию с сайта и установить сразу с защитой Aegis (настройки MCP и чаты сохранятся)?' `
-                -PromptEn 'Remove the Microsoft Store version, automatically download the official web version, and install it with Aegis protection (MCP settings & chats kept)?' `
+                -PromptRu 'Удалить версию Microsoft Store, автоматически скачать официальную классическую версию Anthropic (~300 МБ) и установить сразу с защитой Aegis (настройки MCP и чаты сохранятся)?' `
+                -PromptEn 'Remove the Microsoft Store version, automatically download the official classic Anthropic build (~300 MB), and install it with Aegis protection (MCP settings & chats kept)?' `
                 -DefaultYes $true
             if ($replaceNow) {
                 Write-Host ''
@@ -854,7 +882,7 @@ function Invoke-ActionLaunchDesktop {
                     return 78
                 }
                 Write-AegisBadge -Status 'ok' -Label 'Claude Desktop' -Detail (
-                    Select-Text "Версия с сайта установлена и защищена ($($migOut.ExePath))" "Standard web version installed & protected ($($migOut.ExePath))"
+                    Select-Text "Классическая версия установлена и защищена ($($migOut.ExePath))" "Classic build installed & protected ($($migOut.ExePath))"
                 )
 
                 # Ensure protected Desktop shortcut is created and plain shortcut removed
@@ -867,13 +895,53 @@ function Invoke-ActionLaunchDesktop {
             }
         } else {
             Write-AegisNote (
-                Select-Text 'Запустите Aegis-Claude.bat → пункт [2], чтобы автоматически заменить версию Microsoft Store на защищённую версию с сайта.' 'Run Aegis-Claude.bat → option [2] to automatically replace the Microsoft Store version with the protected web version.'
+                Select-Text 'Запустите Aegis-Claude.bat → пункт [2], чтобы автоматически заменить версию Microsoft Store на классическую версию Anthropic с защитой.' 'Run Aegis-Claude.bat → option [2] to automatically replace the Microsoft Store version with the protected classic Anthropic build.'
             ) 'info' 'info'
             return 78
         }
     }
 
     Write-AegisStep (Select-Text 'Проверка прокси, региона выхода и отсутствия утечек IPv6…' 'Checking proxy, exit country, and IPv6 leak safety…')
+    $deskNow = Find-AegisClaudeDesktop
+    if (-not $deskNow.Installed -and -not $deskNow.BlockedStore -and (Test-InteractiveConsole) -and -not $LaunchDesktop) {
+        Write-AegisNote (
+            Select-Text `
+                'Claude Desktop не установлен. Не скачивайте его с claude.ai/download: новый установщик ставит версию Microsoft Store, которая не изолирует часовой пояс.' `
+                'Claude Desktop is not installed. Do not download it from claude.ai/download: the new installer puts the Microsoft Store version, which cannot isolate the timezone.'
+        ) 'info' 'info'
+        $installNow = Read-AegisConfirm `
+            -PromptRu 'Скачать официальную классическую версию Anthropic (~300 МБ) и установить сразу с защитой Aegis?' `
+            -PromptEn 'Download the official classic Anthropic build (~300 MB) and install it with Aegis protection?' `
+            -DefaultYes $true
+        if (-not $installNow) { return 1 }
+        $pfInst = Invoke-AegisLaunchPreflight -Mode 'cli' -App 'Claude Web'
+        if (-not $pfInst.Allowed) {
+            Write-AegisBadge -Status 'err' -Label 'Kill-Switch' -Detail (
+                Select-Text 'Невозможно безопасно скачать установщик: прокси выключен или маршрут небезопасен' 'Cannot download installer safely: proxy is off or route is unsafe'
+            )
+            if (-not [string]::IsNullOrWhiteSpace($pfInst.Message)) {
+                foreach ($ln in ($pfInst.Message -split "`r?`n")) {
+                    if (-not [string]::IsNullOrWhiteSpace($ln)) { Write-AegisLine ('  ' + $ln.Trim()) 'warn' }
+                }
+            }
+            return 78
+        }
+        $rtNow = Get-AegisRuntimeProfileStatus
+        $pxNow = Get-AegisSystemProxy
+        $polInst = if ($rtNow.NetworkPolicy -in @('system', 'direct')) { $rtNow.NetworkPolicy } elseif ($pxNow.Configured) { 'system' } else { 'direct' }
+        $instOut = Install-AegisStandardClaudeDesktop -RouteMode $polInst -SysProxy $pxNow -OnStep { param([string]$msg) Write-AegisStep $msg }
+        if (-not $instOut.Ok) {
+            Write-AegisBadge -Status 'err' -Label 'Claude Desktop' -Detail $instOut.Error
+            return 1
+        }
+        Write-AegisBadge -Status 'ok' -Label 'Claude Desktop' -Detail (
+            Select-Text "Классическая версия установлена ($($instOut.ExePath))" "Classic build installed ($($instOut.ExePath))"
+        )
+        $netInst = Invoke-AegisNetworkCheck -PreferredRoute $Route -PersistObservation $true -OnStep $null
+        $sessInst = New-AegisBackupSession -Reason 'runtime-guard'
+        [void](Install-AegisRuntimeProfile -NetworkReport $netInst -BackupSession $sessInst -CreateDesktopShortcut $true -CreateBrowserShortcut $false)
+        [void](Complete-AegisBackupSession -Session $sessInst)
+    }
     $res = Start-AegisProtectedDesktop
     if ($res.Ok) {
         Write-AegisBadge -Status 'ok' -Label 'Claude Desktop' -Detail (
@@ -897,7 +965,7 @@ function Invoke-ActionLaunchDesktop {
         return 78
     }
     Write-AegisBadge -Status 'err' -Label 'Claude Desktop' -Detail (
-        Select-Text 'Claude Desktop не найден на этом компьютере.' 'Claude Desktop is not installed on this PC.'
+        Select-Text 'Claude Desktop не найден на этом компьютере — установите его через пункт [2] или [3].' 'Claude Desktop is not installed on this PC — install it via option [2] or [3].'
     )
     return 1
 }
