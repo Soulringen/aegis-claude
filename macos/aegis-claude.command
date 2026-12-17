@@ -82,11 +82,34 @@ while [ $# -gt 0 ]; do
   shift || true
 done
 
-# Load modular Darwin libraries
-. "$SCRIPT_DIR/lib/ui_and_backup.sh"
-. "$SCRIPT_DIR/lib/network_check.sh"
-. "$SCRIPT_DIR/lib/runtime_profile.sh"
-. "$SCRIPT_DIR/lib/config_audit.sh"
+# Load modular Darwin libraries (with automatic fallback to ~/.aegis-claude/app/lib if dragged separately)
+AEGIS_LIB_DIR=""
+AEGIS_RESET_SCRIPT="$SCRIPT_DIR/reset-claude-identity.command"
+if [ -f "$SCRIPT_DIR/lib/ui_and_backup.sh" ] && [ -f "$SCRIPT_DIR/lib/runtime_profile.sh" ]; then
+  AEGIS_LIB_DIR="$SCRIPT_DIR/lib"
+elif [ -f "$AEGIS_HOME/app/lib/ui_and_backup.sh" ] && [ -f "$AEGIS_HOME/app/lib/runtime_profile.sh" ]; then
+  AEGIS_LIB_DIR="$AEGIS_HOME/app/lib"
+  [ -f "$AEGIS_RESET_SCRIPT" ] || AEGIS_RESET_SCRIPT="$AEGIS_HOME/app/reset-claude-identity.command"
+else
+  printf '\n[ОШИБКА / ERROR] Не найдена папка библиотек macos/lib рядом с aegis-claude.command.\n' >&2
+  printf 'Не перетаскивайте файл aegis-claude.command отдельно от папки macos/ — запускайте его из распакованного архива:\n' >&2
+  printf '  cd ~/Downloads/aegis-claude-main && bash macos/aegis-claude.command\n\n' >&2
+  if [ -t 0 ] && [ -t 1 ]; then
+    printf 'Нажмите Enter, чтобы закрыть окно / Press Enter to close...' >&2
+    read -r _ || true
+  fi
+  exit 1
+fi
+
+. "$AEGIS_LIB_DIR/ui_and_backup.sh"
+. "$AEGIS_LIB_DIR/network_check.sh"
+. "$AEGIS_LIB_DIR/runtime_profile.sh"
+. "$AEGIS_LIB_DIR/config_audit.sh"
+
+# Keep ~/.aegis-claude/app synced whenever running from a full folder after initial setup
+if [ -d "$AEGIS_HOME" ] && [ "$AEGIS_LIB_DIR" = "$SCRIPT_DIR/lib" ]; then
+  sync_macos_app_bundle
+fi
 
 init_lang "$REQ_LANG"
 
@@ -538,6 +561,11 @@ do_repair() {
       ui_note info "$(tr_text "Отменено, изменений нет." "Canceled, nothing changed.")"
       return 0
     fi
+    if { [ -d "/Applications/Claude.app" ] || [ -d "$HOME_DIR/Applications/Claude.app" ]; } && [ -d "$HOME_DIR/Desktop" ] && [ "$do_desk_sc" -ne 1 ]; then
+      if ui_confirm "$(tr_text "Создать на Рабочем столе ярлык «Claude (Aegis Protected)»?" "Create a 'Claude (Aegis Protected)' shortcut on your Desktop?")" y; then
+        do_desk_sc=1
+      fi
+    fi
     if [ -n "$br_spec" ] && [ -d "$HOME_DIR/Desktop" ] && [ "$do_br_sc" -ne 1 ]; then
       if ui_confirm "$(tr_text "Создать на Рабочем столе ярлык «Claude Web (Aegis Browser)»?" "Create a 'Claude Web (Aegis Browser)' shortcut on your Desktop?")" y; then
         do_br_sc=1
@@ -586,8 +614,10 @@ do_repair() {
 }
 
 launch_protected_desktop_macos() {
-  if [ ! -d "/Applications/Claude.app" ] && [ ! -d "$HOME_DIR/Applications/Claude.app" ]; then
-    ui_badge err "Claude Desktop" "$(tr_text "Claude.app не найден в /Applications" "Claude.app not found in /Applications")"
+  local claude_app="/Applications/Claude.app"
+  [ -d "$claude_app" ] || claude_app="$HOME_DIR/Applications/Claude.app"
+  if [ ! -d "$claude_app" ]; then
+    ui_badge err "Claude Desktop" "$(tr_text "Claude.app не найден в /Applications (перетащите Claude.app в папку Программы)" "Claude.app not found in /Applications (drag Claude.app into Applications)")"
     return 1
   fi
 
@@ -609,10 +639,19 @@ launch_protected_desktop_macos() {
     if [ "$SYS_PROXY_CFG" -eq 1 ]; then ppol="system"; else ppol="direct"; fi
   fi
 
+  local desk_launcher="$RUNTIME_DIR/Launch-ClaudeDesktop.command"
+  if [ ! -f "$desk_launcher" ] || ! grep -Fq "aegis-desktop-launcher-v2" "$desk_launcher" 2>/dev/null; then
+    write_macos_desktop_launcher "$desk_launcher" "$ptz" "$ploc" "$ppol" "$SYS_PROXY_CFG" "$SYS_PROXY_HTTPS"
+    if [ -f "$HOME_DIR/Desktop/Claude (Aegis Protected).command" ]; then
+      cp -f "$desk_launcher" "$HOME_DIR/Desktop/Claude (Aegis Protected).command" 2>/dev/null && chmod 0755 "$HOME_DIR/Desktop/Claude (Aegis Protected).command" || true
+      clear_macos_quarantine "$HOME_DIR/Desktop/Claude (Aegis Protected).command"
+    fi
+  fi
+
   if [ "$ppol" = "system" ] && [ "$SYS_PROXY_CFG" -eq 1 ] && [ -n "$SYS_PROXY_HTTPS" ]; then
-    TZ="$ptz" LANG="$ploc" LC_ALL="$ploc" open -n -a "Claude" --args --force-webrtc-ip-handling-policy=disable_non_proxied_udp --proxy-server="$SYS_PROXY_HTTPS"
+    TZ="$ptz" LANG="$ploc" LC_ALL="$ploc" open -n -a "$claude_app" --args --force-webrtc-ip-handling-policy=disable_non_proxied_udp --proxy-server="$SYS_PROXY_HTTPS"
   else
-    TZ="$ptz" LANG="$ploc" LC_ALL="$ploc" open -n -a "Claude" --args --force-webrtc-ip-handling-policy=disable_non_proxied_udp
+    TZ="$ptz" LANG="$ploc" LC_ALL="$ploc" open -n -a "$claude_app" --args --force-webrtc-ip-handling-policy=disable_non_proxied_udp
   fi
   ui_badge ok "Claude Desktop" "$(tr_text "Маршрут проверен · запущен с TZ=$ptz и блокировкой утечки WebRTC UDP" "Route verified · launched with TZ=$ptz and WebRTC UDP leak block")"
   if [ ! -f "$RUNTIME_DIR/profile.json" ]; then
@@ -644,29 +683,13 @@ launch_protected_browser_macos() {
   ptz="$(profile_field timezone)"
   pcc="$(profile_field observed_country)"
 
-  # Auto-upgrade Launch-ClaudeBrowser.command (and Desktop shortcut if present) to v2 BrowserGuard
+  # Auto-upgrade Launch-ClaudeBrowser.command (and Desktop shortcut if present) to v4 BrowserGuard
   local br_launcher="$RUNTIME_DIR/Launch-ClaudeBrowser.command"
-  if [ ! -f "$br_launcher" ] || ! grep -Fq "aegis-browser-launcher-v3" "$br_launcher" 2>/dev/null; then
-    local q_pf q_bg q_br_bin q_prof_dir
-    q_pf="$(sq_escape "$RUNTIME_DIR/preflight.sh")"
-    q_bg="$(sq_escape "$RUNTIME_DIR/browser-guard.sh")"
-    q_br_bin="$(sq_escape "$br_bin")"
-    q_prof_dir="$(sq_escape "$AEGIS_HOME/browser-profile")"
-    {
-      printf '#!/bin/sh\n'
-      printf '# aegis-browser-launcher-v3\n'
-      printf '# aegis-preflight-guard-v1\n'
-      printf "if [ ! -x '%s' ] || [ ! -x '%s' ]; then\n" "$q_pf" "$q_bg"
-      printf "  echo '[ERROR] Aegis runtime guard files missing. Re-run Aegis Claude [2].' >&2\n"
-      printf '  exit 78\n'
-      printf 'fi\n'
-      printf "'%s' gui 'Claude Web' || exit \$?\n" "$q_pf"
-      printf 'TARGET_URL="${1:-https://check.aigis.help/}"\n'
-      printf "exec '%s' '%s' '%s' \"\$TARGET_URL\"\n" "$q_bg" "$q_br_bin" "$q_prof_dir"
-    } | write_atomic "$br_launcher"
-    chmod 0755 "$br_launcher"
+  if [ ! -f "$br_launcher" ] || ! grep -Fq "aegis-browser-launcher-v4" "$br_launcher" 2>/dev/null; then
+    write_macos_browser_launcher "$br_launcher" "$br_bin"
     if [ -f "$HOME_DIR/Desktop/Claude Web (Aegis Browser).command" ]; then
       cp -f "$br_launcher" "$HOME_DIR/Desktop/Claude Web (Aegis Browser).command" 2>/dev/null && chmod 0755 "$HOME_DIR/Desktop/Claude Web (Aegis Browser).command" || true
+      clear_macos_quarantine "$HOME_DIR/Desktop/Claude Web (Aegis Browser).command"
     fi
   fi
 
@@ -759,9 +782,9 @@ case "$ACTION" in
     ;;
   reset)
     if [ "$APPLY" -eq 1 ]; then
-      exec bash "$SCRIPT_DIR/reset-claude-identity.command" --apply --lang "$UI_LANG"
+      exec bash "$AEGIS_RESET_SCRIPT" --apply --lang "$UI_LANG"
     else
-      exec bash "$SCRIPT_DIR/reset-claude-identity.command" --lang "$UI_LANG"
+      exec bash "$AEGIS_RESET_SCRIPT" --lang "$UI_LANG"
     fi
     ;;
   desktop)
@@ -1045,7 +1068,7 @@ while true; do
       launch_protected_browser_macos || true
       ;;
     4)
-      AEGIS_FROM_MENU=1 bash "$SCRIPT_DIR/reset-claude-identity.command" --lang "$UI_LANG" || true
+      AEGIS_FROM_MENU=1 bash "$AEGIS_RESET_SCRIPT" --lang "$UI_LANG" || true
       DASH_DIRTY=1
       ;;
     5)
