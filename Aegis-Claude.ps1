@@ -370,6 +370,32 @@ function Show-AegisLocalAudit {
             -ActionRu 'Включите защиту среды [2] — она изолирует их для Claude' -ActionEn 'Enable Runtime Guard [2] to isolate them for Claude'
     }
 
+    $portAudit = Get-AegisLocalProxyPortAudit
+    $portLabel = Select-Text 'Порты прокси (TCP)' 'Local proxy ports'
+    if (-not $portAudit.Exposed) {
+        Write-AegisBadge -Status 'ok' -Label $portLabel -Detail (
+            Select-Text 'Стандартные порты (7890, 10808, 2080) не открыты' 'Default proxy ports (7890, 10808, 2080) not listening'
+        )
+    } else {
+        Write-AegisBadge -Status 'warn' -Label $portLabel -Detail (
+            Select-Text "Открыт стандартный порт: $($portAudit.Summary) — виден при проверке TCP-портов ОС" "Default port listening: $($portAudit.Summary) — visible to OS TCP port scans"
+        )
+        $portProblemRu = if ($portAudit.ClashPort7890) {
+            "Открыт стандартный локальный порт $($portAudit.Summary) — порт 7890 помечается проверками как маркер Clash"
+        } else {
+            "Открыт стандартный локальный порт прокси: $($portAudit.Summary)"
+        }
+        $portProblemEn = if ($portAudit.ClashPort7890) {
+            "Default local port $($portAudit.Summary) is listening — port 7890 is fingerprinted as Clash"
+        } else {
+            "Default local proxy port is listening: $($portAudit.Summary)"
+        }
+        Add-AegisAdvice `
+            -ProblemRu $portProblemRu -ProblemEn $portProblemEn `
+            -ActionRu 'Смените порт в клиенте прокси (во FlClash: Настройки → Сеть → Порт / Mixed Port, например на 27894) и при необходимости повторите [2]' `
+            -ActionEn 'Change the local port in your proxy client (in FlClash: Settings → Network → Mixed Port, e.g. to 27894) and re-run [2] if needed'
+    }
+
     $cfgAudit = Test-AegisClaudeConfigs -ProjectDir $ProjectDir
     if ($cfgAudit.Healthy) {
         Write-AegisBadge -Status 'ok' -Label (Select-Text 'Настройки Claude и MCP' 'Claude & MCP settings') -Detail (
@@ -451,8 +477,9 @@ function Render-AegisDashboard {
     }
 
     $deskDash = Find-AegisClaudeDesktop
+    $portDash = Get-AegisLocalProxyPortAudit
     $tzExposed = ($nt.SensitiveTimeZone -and -not $rt.Active)
-    $envOk = ($nt.NtpHealthy -and $cfg.Healthy -and -not $tzExposed -and -not $deskDash.BlockedStore)
+    $envOk = ($nt.NtpHealthy -and $cfg.Healthy -and -not $tzExposed -and -not $deskDash.BlockedStore -and -not $portDash.Exposed)
     $envLabel = Select-Text 'Параметры среды' 'Environment'
     if ($envOk) {
         $tzPart = if ($nt.SensitiveTimeZone) { Select-Text 'пояс ОС изолирован' 'OS timezone isolated' } else { Select-Text "пояс ОС: $($nt.SystemTimeZone)" "OS timezone: $($nt.SystemTimeZone)" }
@@ -460,6 +487,10 @@ function Render-AegisDashboard {
     } else {
         $parts = New-Object System.Collections.Generic.List[string]
         if ($deskDash.BlockedStore) { [void]$parts.Add((Select-Text 'удалите Claude из Microsoft Store' 'uninstall Microsoft Store Claude')) }
+        if ($portDash.Exposed) {
+            $portNums = ($portDash.PortNumbers -join ', ')
+            [void]$parts.Add((Select-Text "порт прокси $portNums" "proxy port $portNums"))
+        }
         if (-not $nt.NtpHealthy) { [void]$parts.Add((Select-Text 'NTP выключен' 'NTP off')) }
         if ($tzExposed) { [void]$parts.Add((Select-Text 'пояс ОС виден приложению' 'OS timezone visible to the app')) }
         if (-not $cfg.Healthy) { [void]$parts.Add((Select-Text 'есть замечания к настройкам' 'settings need attention')) }
@@ -495,6 +526,7 @@ function Invoke-ActionCheck {
             version        = '2.0.0'
             runtime        = Get-AegisRuntimeProfileStatus
             system_proxy   = Get-AegisSystemProxy
+            proxy_ports    = Get-AegisLocalProxyPortAudit
             hidden_proxies = @(Get-AegisHiddenProxyAudit)
             network_time   = Get-AegisNetworkTimeStatus -ObservedCountry $obsCountry
             config_audit   = Test-AegisClaudeConfigs -ProjectDir $Project
@@ -577,9 +609,13 @@ function Invoke-ActionRepair {
         )
     }
     if (-not $cfgAudit.Healthy) {
-        Write-AegisBadge -Status 'active' -Label (Select-Text 'Исправление настроек' 'Settings repair') -Detail (
-            Select-Text 'Восстановить проверку TLS и безопасные HTTPS-адреса MCP в settings.json' 'Re-enable TLS verification and upgrade verified HTTPS MCP URLs in settings.json'
-        )
+        $nonTelIssues = @($cfgAudit.Issues | Where-Object { $_.Code -ne 'settings.cli_telemetry_enabled' -and $_.Repairable })
+        $cfgPlanDetail = if ($nonTelIssues.Count -eq 0) {
+            Select-Text 'Отключить фоновую телеметрию Claude Code в ~/.claude/settings.json' 'Disable Claude Code background telemetry in ~/.claude/settings.json'
+        } else {
+            Select-Text 'Отключить телеметрию Claude Code, восстановить TLS и HTTPS MCP в settings.json' 'Disable Claude Code telemetry, restore TLS verification & HTTPS MCP URLs in settings.json'
+        }
+        Write-AegisBadge -Status 'active' -Label (Select-Text 'Исправление настроек' 'Settings repair') -Detail $cfgPlanDetail
     }
 
     if (-not $netRep.RouteVerified) {

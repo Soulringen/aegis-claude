@@ -1466,7 +1466,10 @@ generate_posix_wrapper() {
   if [ "$target_name" = "claude" ]; then
     printf 'export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\n'
     printf 'export DISABLE_TELEMETRY=1\n'
+    printf 'export DO_NOT_TRACK=1\n'
     printf 'export DISABLE_ERROR_REPORTING=1\n'
+    printf 'export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1\n'
+    printf 'export DISABLE_FEEDBACK_COMMAND=1\n'
     printf 'export DISABLE_BUG_COMMAND=1\n'
   fi
   printf 'export AEGIS_RUNTIME_PROFILE=1\n'

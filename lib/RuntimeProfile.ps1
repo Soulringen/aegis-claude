@@ -820,7 +820,10 @@ function New-AegisCliWrapperContent {
     if ($TargetName.ToLowerInvariant() -eq 'claude') {
         [void]$lines.Add('@set "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"')
         [void]$lines.Add('@set "DISABLE_TELEMETRY=1"')
+        [void]$lines.Add('@set "DO_NOT_TRACK=1"')
         [void]$lines.Add('@set "DISABLE_ERROR_REPORTING=1"')
+        [void]$lines.Add('@set "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1"')
+        [void]$lines.Add('@set "DISABLE_FEEDBACK_COMMAND=1"')
         [void]$lines.Add('@set "DISABLE_BUG_COMMAND=1"')
     }
     [void]$lines.Add('@set "AEGIS_RUNTIME_PROFILE=1"')

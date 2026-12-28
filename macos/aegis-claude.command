@@ -183,8 +183,9 @@ cfg_issue_human() {
   fi
   [ "$UI_LANG" = "ru" ] || return 0
   case "$code" in
-    settings.tls_disabled)         CFG_H_DESC="Проверка TLS отключена (NODE_TLS_REJECT_UNAUTHORIZED=0)" ;;
-    settings.process_tls_disabled) CFG_H_DESC="NODE_TLS_REJECT_UNAUTHORIZED=0 в окружении текущего процесса" ;;
+    settings.tls_disabled)          CFG_H_DESC="Проверка TLS отключена (NODE_TLS_REJECT_UNAUTHORIZED=0)" ;;
+    settings.process_tls_disabled)  CFG_H_DESC="NODE_TLS_REJECT_UNAUTHORIZED=0 в окружении текущего процесса" ;;
+    settings.cli_telemetry_enabled) CFG_H_DESC="Фоновая телеметрия Claude Code ещё не отключена" ;;
     mcp.auto_approve_all)          CFG_H_DESC="Все MCP-серверы проекта одобряются автоматически (enableAllProjectMcpServers=true)" ;;
     settings.hooks_disabled)       CFG_H_DESC="Все хуки отключены (disableAllHooks=true)" ;;
     settings.overbroad_allow)      CFG_H_DESC="Слишком широкое разрешение ($paren)" ;;
@@ -459,6 +460,28 @@ EOF
       "Включите защиту среды [2] — она изолирует их для Claude" "Enable Runtime Guard [2] to isolate them"
   fi
 
+  audit_local_proxy_ports
+  local pp_lbl
+  pp_lbl="$(tr_text "Порты прокси (TCP)" "Local proxy ports")"
+  if [ "$PROXY_PORTS_EXPOSED" -eq 0 ]; then
+    ui_badge ok "$pp_lbl" "$(tr_text "Стандартные порты (7890, 10808, 2080) не открыты" "Default proxy ports (7890, 10808, 2080) not listening")"
+  else
+    ui_badge warn "$pp_lbl" "$(tr_text "Открыт стандартный порт: $PROXY_PORTS_SUMMARY — виден при проверке TCP-портов ОС" "Default port listening: $PROXY_PORTS_SUMMARY — visible to OS TCP port scans")"
+    if [ "$PROXY_PORTS_CLASH_7890" -eq 1 ]; then
+      ui_advice_tr \
+        "Открыт стандартный локальный порт $PROXY_PORTS_SUMMARY — порт 7890 помечается проверками как маркер Clash" \
+        "Default local port $PROXY_PORTS_SUMMARY is listening — port 7890 is fingerprinted as Clash" \
+        "Смените порт в клиенте прокси (во FlClash: Настройки → Сеть → Порт / Mixed Port, например на 27894) и при необходимости повторите [2]" \
+        "Change the local port in your proxy client (in FlClash: Settings → Network → Mixed Port, e.g. to 27894) and re-run [2] if needed"
+    else
+      ui_advice_tr \
+        "Открыт стандартный локальный порт прокси: $PROXY_PORTS_SUMMARY" \
+        "Default local proxy port is listening: $PROXY_PORTS_SUMMARY" \
+        "Смените порт в клиенте прокси на нестандартный (например 27894) и при необходимости повторите [2]" \
+        "Change the local port in your proxy client to a non-default port (e.g. 27894) and re-run [2] if needed"
+    fi
+  fi
+
   run_macos_config_audit
   local cfg_lbl
   cfg_lbl="$(tr_text "Аудит настроек" "Config audit")"
@@ -512,10 +535,12 @@ do_check() {
   if [ "$AS_JSON" -eq 1 ]; then
     [ "$WITH_NETWORK" -eq 1 ] && run_full_network_check 0
     detect_macos_time_and_ntp
+    audit_local_proxy_ports
     run_macos_config_audit
-    printf '{"version":"2.0.0","ip_address_suppressed":true,"route":"%s","verified":%s,"country":"%s","colo":"%s","masked_ip":"%s","timezone":"%s","locale":"%s","ipv6":"%s","stun":"%s","dns":"%s","network_type":"%s","asn":"%s","stability":"%s","host_tz":"%s","ntp":"%s","config_issues":%d}\n' \
+    printf '{"version":"2.0.0","ip_address_suppressed":true,"route":"%s","verified":%s,"country":"%s","colo":"%s","masked_ip":"%s","timezone":"%s","locale":"%s","ipv6":"%s","stun":"%s","dns":"%s","network_type":"%s","asn":"%s","stability":"%s","host_tz":"%s","ntp":"%s","proxy_ports_exposed":%s,"exposed_proxy_ports":"%s","config_issues":%d}\n' \
       "$NET_ROUTE" "$([ "$NET_VERIFIED" -eq 1 ] && echo true || echo false)" "$NET_COUNTRY" "$NET_COLO" "$NET_MASKED_IP" "$NET_TZ" "$NET_LOCALE" \
-      "$NET_IPV6_STATUS" "$NET_STUN_STATUS" "$NET_DNS_STATUS" "$NET_TYPE" "$NET_ASN" "$NET_STABILITY" "$MACOS_HOST_TZ" "$MACOS_NTP_STATE" "${#CFG_ISSUES[@]}"
+      "$NET_IPV6_STATUS" "$NET_STUN_STATUS" "$NET_DNS_STATUS" "$NET_TYPE" "$NET_ASN" "$NET_STABILITY" "$MACOS_HOST_TZ" "$MACOS_NTP_STATE" \
+      "$([ "$PROXY_PORTS_EXPOSED" -eq 1 ] && echo true || echo false)" "$PROXY_PORTS_NUMS" "${#CFG_ISSUES[@]}"
     return 0
   fi
 
@@ -829,6 +854,7 @@ dash_collect() {
     fi
   fi
   detect_macos_time_and_ntp
+  audit_local_proxy_ports
   run_macos_config_audit
   DASH_CFG_PROBLEMS=0
   if [ "${#CFG_ISSUES[@]}" -gt 0 ]; then
@@ -898,6 +924,9 @@ dash_render() {
     off)             probs="$(tr_text "NTP выключен" "NTP off")" ;;
     *)               oks="$(tr_text "NTP: н/д" "NTP: n/a")" ;;
   esac
+  if [ "$PROXY_PORTS_EXPOSED" -eq 1 ]; then
+    probs="$(join_dot "$probs" "$(tr_text "порт прокси $PROXY_PORTS_NUMS" "proxy port $PROXY_PORTS_NUMS")")"
+  fi
   if [ "$DASH_CFG_PROBLEMS" -gt 0 ]; then
     probs="$(join_dot "$probs" "$(tr_text "есть замечания к настройкам" "settings have issues")")"
   else

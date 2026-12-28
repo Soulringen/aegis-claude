@@ -1,16 +1,46 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version 2.0
 
-function Get-AegisClaudeConfigPaths {
-    param([string]$ProjectDir = '')
+function Get-AegisClaudeGlobalSettingsPath {
     $claudeDir = if (-not [string]::IsNullOrWhiteSpace($env:CLAUDE_CONFIG_DIR)) {
         [System.IO.Path]::GetFullPath($env:CLAUDE_CONFIG_DIR)
     } else {
         Join-Path $env:USERPROFILE '.claude'
     }
+    return (Join-Path $claudeDir 'settings.json')
+}
+
+function Get-AegisClaudePrivacyEnvDefaults {
+    return @(
+        'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+        'DISABLE_TELEMETRY',
+        'DO_NOT_TRACK',
+        'DISABLE_ERROR_REPORTING',
+        'CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY',
+        'DISABLE_FEEDBACK_COMMAND',
+        'DISABLE_BUG_COMMAND'
+    )
+}
+
+function Test-AegisClaudeTelemetryHardened {
+    param($EnvNode)
+    if ($null -eq $EnvNode) { return $false }
+    foreach ($k in @(Get-AegisClaudePrivacyEnvDefaults)) {
+        $val = ([string](Get-AegisProp $EnvNode $k '')).Trim().ToLowerInvariant()
+        if ($val -notin @('1', 'true')) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Get-AegisClaudeConfigPaths {
+    param([string]$ProjectDir = '')
+    $globalSettings = Get-AegisClaudeGlobalSettingsPath
+    $claudeDir = Split-Path -Parent $globalSettings
 
     $paths = New-Object System.Collections.Generic.List[string]
-    [void]$paths.Add((Join-Path $claudeDir 'settings.json'))
+    [void]$paths.Add($globalSettings)
     [void]$paths.Add((Join-Path $claudeDir 'settings.local.json'))
 
     if (-not [string]::IsNullOrWhiteSpace($ProjectDir) -and (Test-Path -LiteralPath $ProjectDir -PathType Container)) {
@@ -224,6 +254,22 @@ function Test-AegisClaudeConfigs {
         }
     }
 
+    $globalSettingsPath = Get-AegisClaudeGlobalSettingsPath
+    $globalParsed = Read-AegisSafeJson -Path $globalSettingsPath
+    if ($globalParsed.Ok) {
+        $globalEnv = if ($globalParsed.Exists -and $null -ne $globalParsed.Data) { Get-AegisProp $globalParsed.Data 'env' $null } else { $null }
+        if (-not $globalParsed.Exists -or -not (Test-AegisClaudeTelemetryHardened -EnvNode $globalEnv)) {
+            [void]$issues.Add([PSCustomObject]@{
+                Severity   = 'warn'
+                Code       = 'settings.cli_telemetry_enabled'
+                Path       = $globalSettingsPath
+                MessageRu  = 'Фоновая телеметрия Claude Code ещё не отключена в ~/.claude/settings.json'
+                MessageEn  = 'Claude Code background telemetry is not yet disabled in ~/.claude/settings.json'
+                Repairable = $true
+            })
+        }
+    }
+
     return [PSCustomObject]@{
         ScannedFiles = @($filesReport.ToArray())
         Issues       = @($issues.ToArray())
@@ -285,11 +331,35 @@ function Repair-AegisClaudeConfigs {
     )
     $repairedFiles = New-Object System.Collections.Generic.List[string]
     $checkedOrigins = @{}
+    $globalSettingsPath = Get-AegisClaudeGlobalSettingsPath
+    $privacyKeys = @(Get-AegisClaudePrivacyEnvDefaults)
     $paths = @(Get-AegisClaudeConfigPaths -ProjectDir $ProjectDir)
 
     foreach ($p in $paths) {
+        $isGlobalSettings = $p.Equals($globalSettingsPath, [System.StringComparison]::OrdinalIgnoreCase)
         $parsed = Read-AegisSafeJson -Path $p
-        if (-not $parsed.Ok -or -not $parsed.Exists -or $null -eq $parsed.Data) { continue }
+        if (-not $parsed.Ok) { continue }
+
+        if (-not $parsed.Exists) {
+            if (-not $isGlobalSettings) { continue }
+            $parentDir = Split-Path -Parent $p
+            if ((Test-Path -LiteralPath $parentDir) -and (Test-AegisReparsePoint -Path $parentDir)) { continue }
+            $freshData = New-Object PSObject
+            $freshEnv = New-Object PSObject
+            foreach ($pk in $privacyKeys) {
+                $freshEnv | Add-Member -NotePropertyName $pk -NotePropertyValue '1' -Force
+            }
+            $freshData | Add-Member -NotePropertyName 'env' -NotePropertyValue $freshEnv -Force
+            if ($null -ne $BackupSession) {
+                [void](Backup-AegisFile -Session $BackupSession -Path $p)
+            }
+            $freshJson = ConvertTo-AegisJsonText -Data $freshData
+            Write-AegisTextAtomic -Path $p -Content $freshJson
+            [void]$repairedFiles.Add($p)
+            continue
+        }
+
+        if ($null -eq $parsed.Data) { continue }
 
         $modified = $false
         $data = $parsed.Data
@@ -301,14 +371,57 @@ function Repair-AegisClaudeConfigs {
             if ($cfgTls -eq '0') {
                 if ($envNode -is [System.Collections.IDictionary]) {
                     [void]$envNode.Remove('NODE_TLS_REJECT_UNAUTHORIZED')
-                } else {
+                } elseif ($null -ne $envNode.PSObject -and $null -ne $envNode.PSObject.Properties['NODE_TLS_REJECT_UNAUTHORIZED']) {
                     $envNode.PSObject.Properties.Remove('NODE_TLS_REJECT_UNAUTHORIZED')
                 }
                 $modified = $true
             }
         }
 
-        # 2. Safe MCP http:// -> https:// upgrade if TLS origin responds
+        # 2. Persist Claude Code anti-telemetry env flags in global ~/.claude/settings.json
+        if ($isGlobalSettings) {
+            if ($data -is [System.Collections.IDictionary]) {
+                if ($null -eq $envNode) {
+                    $envNode = New-Object 'System.Collections.Generic.Dictionary[string,object]'
+                    $data['env'] = $envNode
+                    $modified = $true
+                }
+                if ($envNode -is [System.Collections.IDictionary]) {
+                    foreach ($pk in $privacyKeys) {
+                        $curV = ([string](Get-AegisProp $envNode $pk '')).Trim().ToLowerInvariant()
+                        if ($curV -notin @('1', 'true')) {
+                            $envNode[$pk] = '1'
+                            $modified = $true
+                        }
+                    }
+                }
+            } elseif ($null -ne $data.PSObject -and -not ($data -is [System.Collections.IEnumerable]) -and -not ($data -is [ValueType])) {
+                if ($null -eq $envNode) {
+                    $envNode = New-Object PSObject
+                    $data | Add-Member -NotePropertyName 'env' -NotePropertyValue $envNode -Force
+                    $modified = $true
+                }
+                if ($envNode -is [System.Collections.IDictionary]) {
+                    foreach ($pk in $privacyKeys) {
+                        $curV = ([string](Get-AegisProp $envNode $pk '')).Trim().ToLowerInvariant()
+                        if ($curV -notin @('1', 'true')) {
+                            $envNode[$pk] = '1'
+                            $modified = $true
+                        }
+                    }
+                } elseif ($null -ne $envNode.PSObject -and -not ($envNode -is [System.Collections.IEnumerable]) -and -not ($envNode -is [ValueType])) {
+                    foreach ($pk in $privacyKeys) {
+                        $curV = ([string](Get-AegisProp $envNode $pk '')).Trim().ToLowerInvariant()
+                        if ($curV -notin @('1', 'true')) {
+                            $envNode | Add-Member -NotePropertyName $pk -NotePropertyValue '1' -Force
+                            $modified = $true
+                        }
+                    }
+                }
+            }
+        }
+
+        # 3. Safe MCP http:// -> https:// upgrade if TLS origin responds
         if ($UpgradeMcpHttps) {
             $mcpNode = Get-AegisProp $data 'mcpServers' $null
             if ($null -ne $mcpNode) {

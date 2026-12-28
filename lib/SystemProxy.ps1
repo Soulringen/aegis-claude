@@ -230,3 +230,70 @@ function Get-AegisHiddenProxyAudit {
 
     return @($findings.ToArray())
 }
+
+function Get-AegisLocalProxyPortAudit {
+    param(
+        [int[]]$ListeningPorts = $null
+    )
+    $catalog = @(
+        [PSCustomObject]@{ Port = 7890;  Client = 'Clash / FlClash' },
+        [PSCustomObject]@{ Port = 7891;  Client = 'Clash SOCKS' },
+        [PSCustomObject]@{ Port = 7897;  Client = 'Clash Verge' },
+        [PSCustomObject]@{ Port = 10808; Client = 'v2rayN / Xray' },
+        [PSCustomObject]@{ Port = 10809; Client = 'v2rayN HTTP' },
+        [PSCustomObject]@{ Port = 2080;  Client = 'NekoBox / Sing-box' },
+        [PSCustomObject]@{ Port = 2081;  Client = 'NekoBox HTTP' }
+    )
+
+    $epMap = @{}
+    if ($null -ne $ListeningPorts) {
+        foreach ($lp in $ListeningPorts) {
+            if ($lp -gt 0 -and $lp -le 65535) {
+                if (-not $epMap.ContainsKey($lp)) {
+                    $epMap[$lp] = New-Object System.Collections.Generic.List[string]
+                }
+                [void]$epMap[$lp].Add("127.0.0.1:$lp")
+            }
+        }
+    } else {
+        try {
+            $ipProps = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+            if ($null -ne $ipProps) {
+                foreach ($ep in @($ipProps.GetActiveTcpListeners())) {
+                    if ($null -eq $ep) { continue }
+                    $p = [int]$ep.Port
+                    if (-not $epMap.ContainsKey($p)) {
+                        $epMap[$p] = New-Object System.Collections.Generic.List[string]
+                    }
+                    $epStr = $ep.ToString()
+                    if (-not $epMap[$p].Contains($epStr)) {
+                        [void]$epMap[$p].Add($epStr)
+                    }
+                }
+            }
+        } catch {
+        }
+    }
+
+    $hits = New-Object System.Collections.Generic.List[object]
+    $summaryParts = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in $catalog) {
+        $portNum = [int]$entry.Port
+        if ($epMap.ContainsKey($portNum)) {
+            [void]$hits.Add([PSCustomObject]@{
+                Port      = $portNum
+                Client    = [string]$entry.Client
+                Endpoints = @($epMap[$portNum].ToArray())
+            })
+            [void]$summaryParts.Add("$portNum ($($entry.Client))")
+        }
+    }
+
+    return [PSCustomObject]@{
+        Exposed       = ($hits.Count -gt 0)
+        ClashPort7890 = $epMap.ContainsKey(7890)
+        Ports         = @($hits.ToArray())
+        PortNumbers   = @($hits | ForEach-Object { [int]$_.Port })
+        Summary       = ($summaryParts -join ', ')
+    }
+}

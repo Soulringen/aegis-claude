@@ -118,6 +118,80 @@ audit_hidden_proxies() {
   done
 }
 
+PROXY_PORTS_EXPOSED=0
+PROXY_PORTS_CLASH_7890=0
+PROXY_PORTS_NUMS=""
+PROXY_PORTS_SUMMARY=""
+
+audit_local_proxy_ports() {
+  # Fast local TCP LISTEN scan for fingerprinted default proxy ports (7890/7891/7897 Clash, 10808/10809 v2rayN, 2080/2081 NekoBox).
+  # Uses /usr/sbin/netstat -an -p tcp on macOS so root-owned TUN helper daemons (FlClashCore/mihomo) are detected without sudo.
+  PROXY_PORTS_EXPOSED=0
+  PROXY_PORTS_CLASH_7890=0
+  PROXY_PORTS_NUMS=""
+  PROXY_PORTS_SUMMARY=""
+
+  local raw_ports=""
+  if [ "${AEGIS_MOCK_LISTEN_PORTS+x}" = "x" ]; then
+    raw_ports="$(printf '%s\n' "$AEGIS_MOCK_LISTEN_PORTS" | tr ', ' '\n\n')"
+  elif [ -x /usr/sbin/netstat ]; then
+    raw_ports="$(/usr/sbin/netstat -an -p tcp 2>/dev/null | awk '
+      /LISTEN/ {
+        ep = $4
+        sub(/^.*[.:]/, "", ep)
+        if (ep ~ /^(7890|7891|7897|10808|10809|2080|2081)$/) print ep
+      }
+    ')"
+  elif have ss; then
+    raw_ports="$(ss -tln 2>/dev/null | awk '
+      /LISTEN/ {
+        ep = $4
+        sub(/^.*[.:]/, "", ep)
+        if (ep ~ /^(7890|7891|7897|10808|10809|2080|2081)$/) print ep
+      }
+    ')"
+  elif have netstat; then
+    raw_ports="$(netstat -an 2>/dev/null | awk '
+      /LISTEN/ {
+        ep = $4
+        sub(/^.*[.:]/, "", ep)
+        if (ep ~ /^(7890|7891|7897|10808|10809|2080|2081)$/) print ep
+      }
+    ')"
+  elif have perl; then
+    raw_ports="$(perl -MIO::Socket::INET -e '
+      for my $p (7890, 7891, 7897, 10808, 10809, 2080, 2081) {
+        my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $p, Proto => "tcp", Timeout => 0.08);
+        if ($s) { close $s; print "$p\n"; }
+      }
+    ' 2>/dev/null || true)"
+  fi
+
+  local p label
+  for p in 7890 7891 7897 10808 10809 2080 2081; do
+    if printf '%s\n' "$raw_ports" | grep -Fxq "$p" 2>/dev/null; then
+      PROXY_PORTS_EXPOSED=1
+      [ "$p" = "7890" ] && PROXY_PORTS_CLASH_7890=1
+      case "$p" in
+        7890)  label="7890 (Clash / FlClash)" ;;
+        7891)  label="7891 (Clash SOCKS)" ;;
+        7897)  label="7897 (Clash Verge)" ;;
+        10808) label="10808 (v2rayN / Xray)" ;;
+        10809) label="10809 (v2rayN HTTP)" ;;
+        2080)  label="2080 (NekoBox / Sing-box)" ;;
+        2081)  label="2081 (NekoBox HTTP)" ;;
+      esac
+      if [ -z "$PROXY_PORTS_NUMS" ]; then
+        PROXY_PORTS_NUMS="$p"
+        PROXY_PORTS_SUMMARY="$label"
+      else
+        PROXY_PORTS_NUMS="$PROXY_PORTS_NUMS, $p"
+        PROXY_PORTS_SUMMARY="$PROXY_PORTS_SUMMARY, $label"
+      fi
+    fi
+  done
+}
+
 configured_macos_dns_count() {
   if [ -x /usr/sbin/scutil ] || have scutil; then
     scutil --dns 2>/dev/null | awk '/nameserver\[[0-9]+\][ \t]*:/{gsub(/%[a-zA-Z0-9]+/,"",$3); print $3}' | sort -u | wc -l | tr -d ' '
