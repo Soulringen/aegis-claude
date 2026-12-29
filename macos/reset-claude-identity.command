@@ -4,8 +4,10 @@
 #
 # Preview by default: it prints what it found and deletes nothing until you
 # choose 1. The next launch recreates machineID, userID, ant-did, the device
-# registry, telemetry salts, and the Chromium storage. Local chats and
-# project memory (MEMORY.md) are kept.
+# registry, telemetry salts, and the Chromium storage. Previous-account session
+# transcripts are archived outside Claude so reopening the same project folder
+# on a new account never exposes old OrgUUID/sessionId, while project memory
+# (MEMORY.md, sanitized of originSessionId) is kept in place.
 #
 # The Claude.app itself, macOS locale, timezone, public IP, and Safari/Chrome
 # cookies for claude.ai are outside this script (use macos/aegis-claude.command
@@ -258,6 +260,21 @@ clear_desktop_identity_fields() {
   if [ "$HAS_OSASCRIPT" -eq 1 ]; then
     osascript -l JavaScript - "$cfg_path" <<'EOF' >/dev/null 2>&1
 ObjC.import('Foundation');
+function scrubUuids(node, uuidRe) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (var i = 0; i < node.length; i++) scrubUuids(node[i], uuidRe);
+    return;
+  }
+  Object.keys(node).forEach(function(k) {
+    var v = node[k];
+    if (uuidRe.test(k) || (typeof v === 'string' && uuidRe.test(v))) {
+      delete node[k];
+    } else if (v && typeof v === 'object') {
+      scrubUuids(v, uuidRe);
+    }
+  });
+}
 function run(argv) {
   var p = argv[0];
   var uuidRe = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
@@ -271,19 +288,19 @@ function run(argv) {
   if (cfg && typeof cfg === 'object' && cfg.preferences && typeof cfg.preferences === 'object' && !Array.isArray(cfg.preferences)) {
     var prefs = cfg.preferences;
     Object.keys(prefs).forEach(function(k) {
-      if (k === 'remoteToolsDeviceName' || /ByAccount$/.test(k) || uuidRe.test(k)) {
+      if (
+        k === 'remoteToolsDeviceName' ||
+        k === 'epitaxyPrefs' ||
+        /^keptLaunch/.test(k) ||
+        /ByAccount$/.test(k) ||
+        k === 'launchPreviewSessionScopedSessions' ||
+        k === 'launchPreviewJarsToDelete' ||
+        uuidRe.test(k)
+      ) {
         delete prefs[k];
       }
     });
-    var ep = prefs.epitaxyPrefs;
-    if (ep && typeof ep === 'object' && !Array.isArray(ep)) {
-      var drop = {'dframe-code-sections': 1, 'epitaxy-serene-whistle-decided': 1, 'epitaxy-split-suggestion': 1};
-      Object.keys(ep).forEach(function(k) {
-        if (uuidRe.test(k) || drop[k]) {
-          delete ep[k];
-        }
-      });
-    }
+    scrubUuids(prefs, uuidRe);
   }
   var out = JSON.stringify(cfg, null, 2) + '\n';
   var outNs = $(out);
@@ -299,18 +316,30 @@ EOF
 import json, os, re, sys, tempfile
 p = os.path.abspath(sys.argv[1])
 uuid_re = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+def scrub_uuids(node):
+    if isinstance(node, list):
+        for item in node:
+            scrub_uuids(item)
+    elif isinstance(node, dict):
+        for k in list(node.keys()):
+            v = node[k]
+            if uuid_re.search(k) or (isinstance(v, str) and uuid_re.search(v)):
+                node.pop(k, None)
+            elif isinstance(v, (dict, list)):
+                scrub_uuids(v)
 with open(p, encoding="utf-8-sig") as f:
     cfg = json.load(f)
 prefs = cfg.get("preferences")
 if isinstance(prefs, dict):
     for k in list(prefs.keys()):
-        if k == "remoteToolsDeviceName" or k.endswith("ByAccount") or uuid_re.search(k):
+        if (
+            k in ("remoteToolsDeviceName", "epitaxyPrefs", "launchPreviewSessionScopedSessions", "launchPreviewJarsToDelete")
+            or k.startswith("keptLaunch")
+            or k.endswith("ByAccount")
+            or uuid_re.search(k)
+        ):
             prefs.pop(k, None)
-    ep = prefs.get("epitaxyPrefs")
-    if isinstance(ep, dict):
-        for k in list(ep.keys()):
-            if uuid_re.search(k) or k in ("dframe-code-sections", "epitaxy-serene-whistle-decided", "epitaxy-split-suggestion"):
-                ep.pop(k, None)
+    scrub_uuids(prefs)
 d = os.path.dirname(p)
 fd, tmp = tempfile.mkstemp(prefix=".aegis-tmp-", dir=d)
 try:
@@ -332,30 +361,120 @@ const fs = require('fs');
 const path = require('path');
 const p = path.resolve(process.argv[2]);
 const uuidRe = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
+function scrubUuids(node) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) { for (const x of node) scrubUuids(x); return; }
+  for (const k of Object.keys(node)) {
+    const v = node[k];
+    if (uuidRe.test(k) || (typeof v === 'string' && uuidRe.test(v))) delete node[k];
+    else if (v && typeof v === 'object') scrubUuids(v);
+  }
+}
 let text = fs.readFileSync(p, 'utf8');
 if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
 const cfg = JSON.parse(text);
 if (cfg && typeof cfg === 'object' && cfg.preferences && typeof cfg.preferences === 'object' && !Array.isArray(cfg.preferences)) {
   const prefs = cfg.preferences;
   for (const k of Object.keys(prefs)) {
-    if (k === 'remoteToolsDeviceName' || k.endsWith('ByAccount') || uuidRe.test(k)) delete prefs[k];
+    if (
+      k === 'remoteToolsDeviceName' ||
+      k === 'epitaxyPrefs' ||
+      k.startsWith('keptLaunch') ||
+      k.endsWith('ByAccount') ||
+      k === 'launchPreviewSessionScopedSessions' ||
+      k === 'launchPreviewJarsToDelete' ||
+      uuidRe.test(k)
+    ) delete prefs[k];
   }
-  const ep = prefs.epitaxyPrefs;
-  if (ep && typeof ep === 'object' && !Array.isArray(ep)) {
-    const drop = new Set(['dframe-code-sections', 'epitaxy-serene-whistle-decided', 'epitaxy-split-suggestion']);
-    for (const k of Object.keys(ep)) {
-      if (uuidRe.test(k) || drop.has(k)) delete ep[k];
-    }
-  }
+  scrubUuids(prefs);
 }
 const tmp = path.join(path.dirname(p), `.aegis-tmp-${process.pid}-${Date.now()}`);
 fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
 fs.renameSync(tmp, p);
 EOF
     return $?
+  elif have perl; then
+    perl -MJSON::PP -e '
+      use strict; use warnings;
+      my $p = $ARGV[0];
+      open my $fh, "<:raw", $p or exit 1;
+      local $/; my $raw = <$fh>; close $fh;
+      $raw =~ s/^\xEF\xBB\xBF//;
+      my $cfg = JSON::PP->new->utf8->decode($raw);
+      my $re = qr/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
+      sub scrub {
+        my ($n, $r) = @_;
+        if (ref($n) eq "ARRAY") { scrub($_, $r) for @$n; }
+        elsif (ref($n) eq "HASH") {
+          for my $k (keys %$n) {
+            my $v = $n->{$k};
+            if ($k =~ $r || (!ref($v) && defined($v) && !JSON::PP::is_bool($v) && $v =~ $r)) { delete $n->{$k}; }
+            elsif (ref($v)) { scrub($v, $r); }
+          }
+        }
+      }
+      if (ref($cfg) eq "HASH" && ref($cfg->{preferences}) eq "HASH") {
+        my $pr = $cfg->{preferences};
+        for my $k (keys %$pr) {
+          if ($k eq "remoteToolsDeviceName" || $k eq "epitaxyPrefs" || $k =~ /^keptLaunch/ || $k =~ /ByAccount$/ || $k eq "launchPreviewSessionScopedSessions" || $k eq "launchPreviewJarsToDelete" || $k =~ $re) {
+            delete $pr->{$k};
+          }
+        }
+        scrub($pr, $re);
+      }
+      my $tmp = "$p.aegis-tmp-$$";
+      open my $out, ">:raw", $tmp or exit 1;
+      print $out JSON::PP->new->utf8->pretty->canonical->encode($cfg);
+      close $out or exit 1;
+      rename $tmp, $p or exit 1;
+    ' "$cfg_path" >/dev/null 2>&1
+    return $?
   fi
-  echo "$(tr_text "Не удалось изменить" "Could not edit") $cfg_path ($(tr_text "нет osascript, python или node" "no osascript, python, or node available"))"
+  echo "$(tr_text "Не удалось изменить" "Could not edit") $cfg_path ($(tr_text "нет osascript, python, node или perl" "no osascript, python, node, or perl available"))"
   return 1
+}
+
+scrub_project_memory_session_ids() {
+  local proj_root="$1"
+  [ -d "$proj_root" ] && [ ! -L "$proj_root" ] || return 0
+  have perl || return 0
+  local pdir mfile scrubbed=0
+  for pdir in "$proj_root"/*; do
+    [ -d "$pdir" ] && [ ! -L "$pdir" ] || continue
+    [ -d "$pdir/memory" ] && [ ! -L "$pdir/memory" ] || continue
+    while IFS= read -r mfile; do
+      [ -n "$mfile" ] && [ -f "$mfile" ] && [ ! -L "$mfile" ] || continue
+      if grep -Eq '^[[:space:]]*(originSessionId|accountUuid|organizationUuid)[[:space:]]*:' "$mfile" 2>/dev/null; then
+        if perl -e '
+          use strict; use warnings;
+          my $f = $ARGV[0];
+          open my $in, "<:raw", $f or exit 1;
+          local $/; my $s = <$in>; close $in;
+          my $orig = $s;
+          $s =~ s/^[ \t]*(?:originSessionId|accountUuid|organizationUuid)[ \t]*:[^\r\n]*\r?\n//mg;
+          if ($s ne $orig) {
+            my $tmp = "$f.aegis-tmp-$$";
+            open my $out, ">:raw", $tmp or exit 1;
+            print $out $s;
+            close $out or exit 1;
+            rename $tmp, $f or exit 1;
+          }
+        ' "$mfile" >/dev/null 2>&1; then
+          scrubbed=$((scrubbed + 1))
+        fi
+      fi
+    done <<EOF
+$(find "$pdir/memory" -type f -name '*.md' ! -type l 2>/dev/null)
+EOF
+  done
+  printf '%s' "$scrubbed"
+}
+
+seed_clean_webrtc_preferences() {
+  [ -d "$APPSUP" ] && [ ! -L "$APPSUP" ] || return 0
+  local pref="$APPSUP/Preferences"
+  [ ! -L "$pref" ] || return 0
+  printf '%s' '{"webrtc":{"ip_handling_policy":"disable_non_proxied_udp","multiple_routes_enabled":false,"nonproxied_udp_enabled":false}}' > "$pref" 2>/dev/null || true
 }
 
 scan_third_party_claude_credentials() {
@@ -537,8 +656,9 @@ add_target() {
 
 # CLI (~/.claude or $CLAUDE_CONFIG_DIR): identity, telemetry, policy stamps and caches
 for n in \
-  ".claude.json" ".credentials.json" ".last-cleanup" \
+  ".claude.json" ".credentials.json" ".last-cleanup" "history.jsonl" \
   "backups" "cache" "ide" "session-env" "telemetry" "shell-snapshots" "statsig" "debug" \
+  "paste-cache" "todos" "plans" "tasks" \
   "policy-limits.json" "policy-limits.json.stamp.json" "remote-settings.json"; do
   add_target "$CLAUDE_HOME/$n"
 done
@@ -552,6 +672,9 @@ for f in "$HOME_DIR"/.claude.json.*; do add_target "$f"; done
 for n in \
   "ant-did" "ant-device-registry.json" "ant-device-key-generation.json" \
   "remote-control-state.json" "ccd-ids.json" "ccd-session-presets.json" "ccd-session-secrets" \
+  "ccd-limit-auto-resume.json" "clear-organizations.json" "cli-session-handles.key" \
+  "previous-profile-additions.json" "remote-file-download-parts.json" "slate-mooring.json" \
+  "last-good-load.json" "artifact-apps-installed-win32.json" \
   "config.json" "config.json.journal" "plan-usage-history.json" \
   "buddy-tokens.json" "ssh-remote-server-state.json" \
   "cowork-enabled-cli-ops.json" "cowork-memory-resets.json" "cowork-clientdata-cache.json" \
@@ -563,18 +686,22 @@ for n in \
   "projects-sent-to-a-session-host.json" "msal-cache.json" "msal_token_cache.json" "tokens.json" \
   "window-state.json" "design" \
   "spaces-present" "rpm" "plugin-list" "git-shadow" "pending-uploads" "preview-last-frames" "side-session-notes" \
+  "scratch-workspaces" "scheduled-task-grants" "downloads-under-way" \
   "Preferences" "Local State" "DIPS" "DIPS-wal" "SharedStorage" "SharedStorage-wal" \
   "InterestGroups" "InterestGroups-wal" "declarative_performance_observer.db" \
   "declarative_performance_observer.db-journal" "fcache"; do
   add_target "$APPSUP/$n"
 done
-for f in "$APPSUP"/config.json.corrupt-* "$APPSUP"/memory-migration-state.json.corrupt-*; do
+for f in "$APPSUP"/*.json "$APPSUP"/*.key "$APPSUP"/*.corrupt-*; do
+  [ -f "$f" ] || continue
+  [ "$(basename "$f")" = "claude_desktop_config.json" ] && continue
   add_target "$f"
 done
 
 # Desktop Chromium storage
 for n in \
   "Network" "Local Storage" "Session Storage" "IndexedDB" "WebStorage" "shared_proto_db" \
+  "Extension State" \
   "sentry" "logs" "Cache" "Code Cache" "GPUCache" "GPUPersistentCache" "GrShaderCache" "ShaderCache" \
   "DawnGraphiteCache" "DawnWebGPUCache" \
   "blob_storage" "Crashpad" "Partitions" "File System" "VideoDecodeStats" "Shared Dictionary" \
@@ -602,15 +729,74 @@ AEGIS_HOME_DIR="${AEGIS_CLAUDE_HOME:-$HOME_DIR/.aegis-claude}"
 AEGIS_HOME_DIR="${AEGIS_HOME_DIR%/}"
 add_target "$AEGIS_HOME_DIR/browser-profile"
 
-# ---- kept (chats & project memory) -----------------------------------------
+# ---- cross-account session & project isolation plan ------------------------
+
+ARCHIVE_BASE_ROOT="$AEGIS_HOME_DIR/archived-sessions"
+ARCHIVE_SRCS=()
+ARCHIVE_RELS=()
+ARCHIVE_KBS=()
+
+add_archive_item() {
+  local src="$1" rel="$2"
+  [ -e "$src" ] && [ ! -L "$src" ] || return 0
+  ARCHIVE_SRCS+=("$src")
+  ARCHIVE_RELS+=("$rel")
+  ARCHIVE_KBS+=("$(size_kb "$src")")
+}
+
+dir_has_entries() {
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  find "$1" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null | grep -q .
+}
+
+for dsub in "claude-code-sessions" "local-agent-mode-sessions"; do
+  if dir_has_entries "$APPSUP/$dsub"; then
+    add_archive_item "$APPSUP/$dsub" "desktop-$dsub"
+  fi
+done
+
+for csub in "sessions" "file-history"; do
+  if dir_has_entries "$CLAUDE_HOME/$csub"; then
+    add_archive_item "$CLAUDE_HOME/$csub" "cli-$csub"
+  fi
+done
+
+if [ -d "$CLAUDE_HOME/projects" ] && [ ! -L "$CLAUDE_HOME/projects" ]; then
+  for pdir in "$CLAUDE_HOME/projects"/*; do
+    [ -d "$pdir" ] && [ ! -L "$pdir" ] || continue
+    pname="$(basename "$pdir")"
+    case "$pname" in
+      *scratch-workspaces*)
+        add_archive_item "$pdir" "cli-projects/$pname"
+        continue
+        ;;
+    esac
+    has_mem=0
+    if [ -d "$pdir/memory" ] && [ ! -L "$pdir/memory" ]; then
+      if find "$pdir/memory" -type f ! -type l -print -quit 2>/dev/null | grep -q .; then
+        has_mem=1
+      fi
+    fi
+    if [ "$has_mem" -eq 0 ]; then
+      if dir_has_entries "$pdir"; then
+        add_archive_item "$pdir" "cli-projects/$pname"
+      fi
+    else
+      for ch in "$pdir"/* "$pdir"/.[!.]* "$pdir"/..?*; do
+        [ -e "$ch" ] || continue
+        [ -L "$ch" ] && continue
+        cname="$(basename "$ch")"
+        [ "$cname" = "memory" ] && continue
+        add_archive_item "$ch" "cli-projects/$pname/$cname"
+      done
+    fi
+  done
+fi
+
+# ---- kept (anti-telemetry settings & project memory) -----------------------
 
 KEPT=(
-  "$CLAUDE_HOME/projects"
-  "$CLAUDE_HOME/sessions"
-  "$CLAUDE_HOME/file-history"
   "$CLAUDE_HOME/settings.json"
-  "$APPSUP/claude-code-sessions"
-  "$APPSUP/local-agent-mode-sessions"
 )
 
 # ---- report ----------------------------------------------------------------
@@ -708,13 +894,27 @@ else
   printf '  %s%s: %s · %s%s\n' "$C_BOLD" "$(tr_text "Всего" "Total")" "$(items_word "${#TARGETS[@]}")" "$(human_kb "$total_kb")" "$C_RESET"
 fi
 
+ui_section "$(tr_text "Изоляция проектов и прошлых сессий (в архив вне Claude)" "Project & session isolation (archived outside Claude)")"
+if [ "${#ARCHIVE_SRCS[@]}" -eq 0 ]; then
+  ui_badge muted "$(tr_text "Сессии прошлых аккаунтов" "Old account sessions")" "$(tr_text "Не найдено" "None found")"
+else
+  arch_kb=0
+  ai=0
+  while [ "$ai" -lt "${#ARCHIVE_KBS[@]}" ]; do
+    arch_kb=$((arch_kb + ARCHIVE_KBS[$ai]))
+    ai=$((ai + 1))
+  done
+  ui_badge warn "$(tr_text "Сессии прошлых аккаунтов" "Old account sessions")" "$(items_word "${#ARCHIVE_SRCS[@]}") · $(human_kb "$arch_kb")"
+  ui_note info "$(tr_text "Переносятся в $(display_path "$ARCHIVE_BASE_ROOT")/<дата>: диалоги не теряются, но новый аккаунт не увидит старые OrgUUID / sessionId при открытии тех же проектов." "Moved to $(display_path "$ARCHIVE_BASE_ROOT")/<timestamp>: chats stay on disk, while the new account cannot see old OrgUUID / sessionId when opening the same project folders.")"
+fi
+
 ui_section "$(tr_text "Будут остановлены" "Will be stopped")"
 ui_badge info "Claude Desktop" "Claude.app"
 ui_badge info "Claude Code (CLI)" "$(tr_text "процессы claude-code" "claude-code processes")"
 ui_badge info "$(tr_text "Браузер Aegis" "Aegis browser")" "$(tr_text "только изолированный профиль Aegis" "only the isolated Aegis profile")"
 
 ui_section "$(tr_text "Сохраняется" "Kept")"
-ui_badge ok "$(tr_text "Диалоги и сессии" "Chats & sessions")" "$(tr_text "локальные диалоги, история файлов, settings.json" "local chats, file history, settings.json")"
+ui_badge ok "settings.json" "$(tr_text "флаги защиты и отключения телеметрии" "guard & anti-telemetry settings")"
 kept_any=0
 for k in "${KEPT[@]}"; do
   if [ -e "$k" ]; then
@@ -723,7 +923,7 @@ for k in "${KEPT[@]}"; do
   fi
 done
 [ "$kept_any" -eq 0 ] && path_item "$(tr_text "на диске пока ничего нет" "none found on disk")"
-ui_badge ok "MEMORY.md" "$(tr_text "память проектов остаётся на диске" "project memory stays on disk")"
+ui_badge ok "MEMORY.md" "$(tr_text "память всех проектов сохраняется на месте (метка originSessionId старого аккаунта очищается)" "project memory stays in place (old-account originSessionId metadata is stripped)")"
 ui_badge ok "Claude.app" "$(tr_text "само приложение не удаляется" "the app itself is not removed")"
 ui_badge ok "$(tr_text "Система" "System")" "$(tr_text "язык, часовой пояс и IP-адрес macOS (защита сети — пункт [2] главного меню)" "macOS locale, timezone and IP (network guard: option [2] in the main menu)")"
 ui_badge ok "$(tr_text "Основной браузер" "Main browser")" "$(tr_text "cookies claude.ai в Safari / Chrome" "claude.ai cookies in Safari / Chrome")"
@@ -815,6 +1015,41 @@ if [ "${#FAILED[@]}" -gt 0 ]; then
   done
 fi
 
+# ---- archive previous-account sessions & scrub MEMORY originSessionId ------
+
+if [ "${#ARCHIVE_SRCS[@]}" -gt 0 ]; then
+  ARCH_STAMP="$(date +%Y%m%d-%H%M%S 2>/dev/null || printf 'archive')"
+  ARCH_DEST_DIR="$ARCHIVE_BASE_ROOT/$ARCH_STAMP"
+  step_line "$(tr_text "Изоляция сессий прошлых аккаунтов в архив" "Archiving previous-account sessions to") $(display_path "$ARCH_DEST_DIR")"
+  ai=0
+  while [ "$ai" -lt "${#ARCHIVE_SRCS[@]}" ]; do
+    asrc="${ARCHIVE_SRCS[$ai]}"
+    arel="${ARCHIVE_RELS[$ai]}"
+    if [ -e "$asrc" ]; then
+      if [ -L "$asrc" ]; then
+        warn_line "$(tr_text "Пропущена символическая ссылка:" "Skipped symlink:") $(display_path "$asrc")"
+        FAILED+=("$asrc")
+      else
+        adst="$ARCH_DEST_DIR/$arel"
+        mkdir -p "$(dirname "$adst")" 2>/dev/null || true
+        if ! mv -- "$asrc" "$adst" 2>/dev/null; then
+          FAILED+=("$asrc")
+          warn_line "$(tr_text "Не удалось перенести в архив:" "Could not archive:") $(display_path "$asrc")"
+        fi
+      fi
+    fi
+    ai=$((ai + 1))
+  done
+fi
+
+if [ -d "$CLAUDE_HOME/projects" ] && [ ! -L "$CLAUDE_HOME/projects" ]; then
+  SCRUBBED_MD="$(scrub_project_memory_session_ids "$CLAUDE_HOME/projects")"
+  case "$SCRUBBED_MD" in
+    ''|0) ;;
+    *) step_line "$(tr_text "Очищены метки старых сессий (originSessionId) в MEMORY:" "Stripped old originSessionId metadata in MEMORY files:") $SCRUBBED_MD" ;;
+  esac
+fi
+
 # ---- edit claude_desktop_config.json atomically ----------------------------
 
 CFG="$APPSUP/claude_desktop_config.json"
@@ -825,6 +1060,8 @@ if [ -f "$CFG" ]; then
     warn_line "$(tr_text "Не удалось изменить:" "Could not edit:") $(display_path "$CFG")"
   fi
 fi
+
+seed_clean_webrtc_preferences
 
 # ---- Keychain login item (default + hashed CLAUDE_CONFIG_DIR service) ------
 

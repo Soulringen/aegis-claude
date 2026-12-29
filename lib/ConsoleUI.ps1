@@ -50,7 +50,7 @@ function Set-AegisGlyphSet {
     } else {
         $script:AegisGlyphs = @{
             ok = [string][char]0x221A; warn = '!'; err = [string][char]0x00D7
-            info = 'i'; active = [string][char]0x2022; muted = [string][char]0x25E6
+            info = 'i'; active = [string][char]0x2022; muted = [string][char]0x25CB
             pointer = [string][char]0x25BA; step = [string][char]0x2219; arrow = [string][char]0x2192
         }
     }
@@ -104,8 +104,90 @@ function Initialize-AegisConsole {
         Set-AegisGlyphSet ($modernTerminal -or $redirected)
     }
 
+    if (-not ('AegisConsoleNative.Win32' -as [type])) {
+        try {
+            Add-Type -Namespace AegisConsoleNative -Name Win32 -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+public struct CONSOLE_FONT_INFOEX {
+    public uint cbSize;
+    public uint nFont;
+    public short FontSizeX;
+    public short FontSizeY;
+    public uint FontFamily;
+    public uint FontWeight;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+    public string FaceName;
+}
+
+[DllImport("kernel32.dll", SetLastError = true)]
+public static extern IntPtr GetStdHandle(int nStdHandle);
+[DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+[DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern bool GetCurrentConsoleFontEx(IntPtr hConsoleOutput, bool bMaximumWindow, ref CONSOLE_FONT_INFOEX lpConsoleCurrentFontEx);
+[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern bool SetCurrentConsoleFontEx(IntPtr hConsoleOutput, bool bMaximumWindow, ref CONSOLE_FONT_INFOEX lpConsoleCurrentFontEx);
+'@ -ErrorAction Stop
+        } catch {
+        }
+    }
+
     if (-not $redirected) {
         try { $Host.UI.RawUI.WindowTitle = 'Aegis Claude v2.0' } catch {}
+        # Classic cmd.exe/conhost starts with an unscaled 16px default font that looks tiny on modern 1080p/2K/4K HiDPI displays.
+        # Switch this console session to crisp TrueType Consolas (20pt-logical, auto-stepping to 17 on 768p laptops) + comfortable window size.
+        if ([string]::IsNullOrWhiteSpace($env:WT_SESSION) -and [string]::IsNullOrWhiteSpace($env:TERM_PROGRAM)) {
+            try {
+                if ('AegisConsoleNative.Win32' -as [type]) {
+                    $hOut = [AegisConsoleNative.Win32]::GetStdHandle(-11)
+                    $curFont = New-Object AegisConsoleNative.Win32+CONSOLE_FONT_INFOEX
+                    $curFont.cbSize = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($curFont)
+                    if ([AegisConsoleNative.Win32]::GetCurrentConsoleFontEx($hOut, $false, [ref]$curFont)) {
+                        if ($curFont.FontSizeY -lt 20 -or ($curFont.FontFamily -band 4) -eq 0) {
+                            $newFont = New-Object AegisConsoleNative.Win32+CONSOLE_FONT_INFOEX
+                            $newFont.cbSize = $curFont.cbSize
+                            $newFont.nFont = 0
+                            $newFont.FontSizeX = 0
+                            $newFont.FontSizeY = 20
+                            $newFont.FontFamily = 54
+                            $newFont.FontWeight = 400
+                            $newFont.FaceName = 'Consolas'
+                            [void][AegisConsoleNative.Win32]::SetCurrentConsoleFontEx($hOut, $false, [ref]$newFont)
+                            if ([Console]::LargestWindowHeight -lt 33 -or [Console]::LargestWindowWidth -lt 110) {
+                                $newFont.FontSizeY = 17
+                                [void][AegisConsoleNative.Win32]::SetCurrentConsoleFontEx($hOut, $false, [ref]$newFont)
+                            }
+                        }
+                    }
+                }
+
+                $rawUi = $Host.UI.RawUI
+                $curWin = $rawUi.WindowSize
+                $curBuf = $rawUi.BufferSize
+                $maxW = [Console]::LargestWindowWidth
+                $maxH = [Console]::LargestWindowHeight
+                if ($maxW -ge 80 -and $maxH -ge 25) {
+                    $safeMaxW = [Math]::Max(80, $maxW - 6)
+                    $safeMaxH = [Math]::Max(24, $maxH - 5)
+                    $targetW = [Math]::Min($safeMaxW, [Math]::Max($curWin.Width, 118))
+                    $targetH = [Math]::Min($safeMaxH, [Math]::Max($curWin.Height, 36))
+                    if ($targetW -ne $curWin.Width -or $targetH -ne $curWin.Height) {
+                        if ($targetW -lt $curWin.Width -or $targetH -lt $curWin.Height) {
+                            $shrinkW = [Math]::Min($curWin.Width, $targetW)
+                            $shrinkH = [Math]::Min($curWin.Height, $targetH)
+                            $rawUi.WindowSize = New-Object System.Management.Automation.Host.Size($shrinkW, $shrinkH)
+                        }
+                        $newBufW = [Math]::Max($curBuf.Width, $targetW)
+                        $newBufH = [Math]::Max($curBuf.Height, [Math]::Max(3000, $targetH))
+                        $rawUi.BufferSize = New-Object System.Management.Automation.Host.Size($newBufW, $newBufH)
+                        $rawUi.WindowSize = New-Object System.Management.Automation.Host.Size($targetW, $targetH)
+                    }
+                }
+            } catch {
+            }
+        }
     }
 
     if (-not [string]::IsNullOrWhiteSpace($env:NO_COLOR) -or $redirected) {
@@ -114,16 +196,6 @@ function Initialize-AegisConsole {
     }
 
     try {
-        if (-not ('AegisConsoleNative.Win32' -as [type])) {
-            Add-Type -Namespace AegisConsoleNative -Name Win32 -MemberDefinition @'
-[DllImport("kernel32.dll", SetLastError = true)]
-public static extern IntPtr GetStdHandle(int nStdHandle);
-[DllImport("kernel32.dll", SetLastError = true)]
-public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
-[DllImport("kernel32.dll", SetLastError = true)]
-public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
-'@ -ErrorAction Stop
-        }
         $handle = [AegisConsoleNative.Win32]::GetStdHandle(-11) # STD_OUTPUT_HANDLE
         $mode = [uint32]0
         if ([AegisConsoleNative.Win32]::GetConsoleMode($handle, [ref]$mode)) {

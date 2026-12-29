@@ -1017,6 +1017,14 @@ function Invoke-ActionLaunchBrowser {
                 "Маршрут проверен · отдельные cookies · TZ=$($res.Timezone) · язык $($res.BrowserLang) · защита WebRTC UDP" `
                 "Route verified · separate cookies · TZ=$($res.Timezone) · lang $($res.BrowserLang) · WebRTC UDP guard"
         )
+        if ($res.PSObject.Properties['NeedsRestartForWebRtc'] -and $res.NeedsRestartForWebRtc) {
+            Write-Host ''
+            Write-AegisNote (
+                Select-Text `
+                    'Внимание: окно Aegis Browser уже было открыто до обновления политики WebRTC. Полностью закройте это окно браузера и откройте [4] ещё раз, чтобы включилась защита WebRTC в Preferences.' `
+                    'Note: an Aegis Browser window from before the WebRTC policy update was already open. Close all tabs of that Aegis Browser window and run [4] once more so the updated WebRTC Preferences policy takes effect.'
+            ) 'warn' 'warn'
+        }
         Write-Host ''
         Write-AegisNote (
             Select-Text `
@@ -1103,7 +1111,7 @@ function Get-AegisMenuItems {
             Id    = 'reset'
             Key   = '5'
             Label = (Select-Text 'Сбросить локальные идентификаторы Claude' 'Reset local Claude identifiers')
-            Hint  = (Select-Text 'Удаляет machineID, ant-did, соли телеметрии и профиль браузера Aegis. Диалоги и MEMORY.md сохраняются' 'Removes machineID, ant-did, telemetry salts and the Aegis browser profile. Chats and MEMORY.md are kept')
+            Hint  = (Select-Text 'Удаляет machineID, ant-did, соли, профиль браузера Aegis и изолирует прошлые сессии проектов в архив (MEMORY.md сохраняется)' 'Removes machineID, ant-did, salts & Aegis browser profile, and archives old project sessions (MEMORY.md stays)')
         },
         [PSCustomObject]@{
             Id    = 'restore'

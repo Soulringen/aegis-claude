@@ -207,6 +207,63 @@ function Test-AegisBrowserDevToolsAlive {
     }
 }
 
+function Update-AegisChromiumJsonWebRtcAndIntl {
+    param(
+        [string]$RawJson,
+        [string]$SafeLangs = ''
+    )
+    $webrtcFragment = '"webrtc":{"ip_handling_policy":"disable_non_proxied_udp","multiple_routes_enabled":false,"nonproxied_udp_enabled":false}'
+    $intlFragment = if (-not [string]::IsNullOrWhiteSpace($SafeLangs)) {
+        '"intl":{"accept_languages":"' + $SafeLangs + '","selected_languages":"' + $SafeLangs + '"}'
+    } else {
+        ''
+    }
+    $freshJson = if ($intlFragment) { '{' + $intlFragment + ',' + $webrtcFragment + '}' } else { '{' + $webrtcFragment + '}' }
+
+    if ([string]::IsNullOrWhiteSpace($RawJson)) { return $freshJson }
+    $trimmed = $RawJson.Trim()
+    if ([string]::IsNullOrWhiteSpace($trimmed) -or -not $trimmed.StartsWith('{')) { return $freshJson }
+    if ($trimmed -eq '{}') { return $freshJson }
+
+    $updated = $RawJson
+
+    if ($intlFragment) {
+        $hadAccept = $false
+        if ($updated -match '"accept_languages"\s*:\s*"[^"]*"') {
+            $updated = [regex]::Replace($updated, '"accept_languages"\s*:\s*"[^"]*"', ('"accept_languages":"' + $SafeLangs + '"'))
+            $hadAccept = $true
+        }
+        if ($updated -match '"selected_languages"\s*:\s*"[^"]*"') {
+            $updated = [regex]::Replace($updated, '"selected_languages"\s*:\s*"[^"]*"', ('"selected_languages":"' + $SafeLangs + '"'))
+        }
+        if (-not $hadAccept) {
+            if ($updated -match '"intl"\s*:\s*\{\s*\}') {
+                $updated = [regex]::Replace($updated, '"intl"\s*:\s*\{\s*\}', $intlFragment, 1)
+            } elseif ($updated -match '"intl"\s*:\s*\{') {
+                $updated = [regex]::Replace($updated, '"intl"\s*:\s*\{', ('"intl":{"accept_languages":"' + $SafeLangs + '","selected_languages":"' + $SafeLangs + '",'), 1)
+            } else {
+                $idx = $updated.IndexOf('{')
+                $updated = $updated.Substring(0, $idx + 1) + $intlFragment + ',' + $updated.Substring($idx + 1)
+            }
+        }
+    }
+
+    if ($updated -match '"webrtc"\s*:\s*\{[^{}]*\}') {
+        $updated = [regex]::Replace($updated, '"webrtc"\s*:\s*\{[^{}]*\}', $webrtcFragment, 1)
+    } elseif ($updated -match '"webrtc"\s*:\s*\{') {
+        if ($updated -match '"ip_handling_policy"\s*:\s*"[^"]*"') {
+            $updated = [regex]::Replace($updated, '"ip_handling_policy"\s*:\s*"[^"]*"', '"ip_handling_policy":"disable_non_proxied_udp"')
+        } else {
+            $updated = [regex]::Replace($updated, '"webrtc"\s*:\s*\{', '"webrtc":{"ip_handling_policy":"disable_non_proxied_udp","multiple_routes_enabled":false,"nonproxied_udp_enabled":false,', 1)
+        }
+    } else {
+        $idxW = $updated.IndexOf('{')
+        $updated = $updated.Substring(0, $idxW + 1) + $webrtcFragment + ',' + $updated.Substring($idxW + 1)
+    }
+
+    return $updated
+}
+
 function Set-AegisBrowserPreferencesAcceptLang {
     param(
         [string]$ProfileDir,
@@ -227,46 +284,19 @@ function Set-AegisBrowserPreferencesAcceptLang {
     $safeLangs = ($AcceptLanguages -replace '[^A-Za-z0-9,_-]', '')
     if ([string]::IsNullOrWhiteSpace($safeLangs)) { $safeLangs = 'en-US,en' }
 
-    $freshJson = '{"intl":{"accept_languages":"' + $safeLangs + '","selected_languages":"' + $safeLangs + '"}}'
     if (-not (Test-Path -LiteralPath $prefPath -PathType Leaf)) {
-        Write-AegisTextAtomic -Path $prefPath -Content $freshJson
+        Write-AegisTextAtomic -Path $prefPath -Content (Update-AegisChromiumJsonWebRtcAndIntl -RawJson '' -SafeLangs $safeLangs)
         return
     }
 
     try {
         $fi = Get-Item -LiteralPath $prefPath -Force -ErrorAction Stop
         if ($fi.Length -le 0 -or $fi.Length -gt 16777216) {
-            if ($fi.Length -le 0) { Write-AegisTextAtomic -Path $prefPath -Content $freshJson }
+            if ($fi.Length -le 0) { Write-AegisTextAtomic -Path $prefPath -Content (Update-AegisChromiumJsonWebRtcAndIntl -RawJson '' -SafeLangs $safeLangs) }
             return
         }
         $raw = [System.IO.File]::ReadAllText($prefPath, [System.Text.Encoding]::UTF8)
-        $trimmed = $raw.Trim()
-        if ([string]::IsNullOrWhiteSpace($trimmed) -or -not $trimmed.StartsWith('{')) {
-            Write-AegisTextAtomic -Path $prefPath -Content $freshJson
-            return
-        }
-
-        $updated = $raw
-        $hadAccept = $false
-        if ($updated -match '"accept_languages"\s*:\s*"[^"]*"') {
-            $updated = [regex]::Replace($updated, '"accept_languages"\s*:\s*"[^"]*"', ('"accept_languages":"' + $safeLangs + '"'))
-            $hadAccept = $true
-        }
-        if ($updated -match '"selected_languages"\s*:\s*"[^"]*"') {
-            $updated = [regex]::Replace($updated, '"selected_languages"\s*:\s*"[^"]*"', ('"selected_languages":"' + $safeLangs + '"'))
-        }
-        if (-not $hadAccept) {
-            if ($updated -match '"intl"\s*:\s*\{\s*\}') {
-                $updated = [regex]::Replace($updated, '"intl"\s*:\s*\{\s*\}', ('"intl":{"accept_languages":"' + $safeLangs + '","selected_languages":"' + $safeLangs + '"}'), 1)
-            } elseif ($updated -match '"intl"\s*:\s*\{') {
-                $updated = [regex]::Replace($updated, '"intl"\s*:\s*\{', ('"intl":{"accept_languages":"' + $safeLangs + '","selected_languages":"' + $safeLangs + '",'), 1)
-            } elseif ($trimmed -eq '{}') {
-                $updated = $freshJson
-            } else {
-                $idx = $updated.IndexOf('{')
-                $updated = $updated.Substring(0, $idx + 1) + '"intl":{"accept_languages":"' + $safeLangs + '","selected_languages":"' + $safeLangs + '"},' + $updated.Substring($idx + 1)
-            }
-        }
+        $updated = Update-AegisChromiumJsonWebRtcAndIntl -RawJson $raw -SafeLangs $safeLangs
         if ($updated -ne $raw) {
             Write-AegisTextAtomic -Path $prefPath -Content $updated
         }
@@ -634,7 +664,9 @@ function Update-PreferencesAcceptLang {
     $safeLangs = ($AcceptLangs -replace '[^A-Za-z0-9,_-]', '')
     if ([string]::IsNullOrWhiteSpace($safeLangs)) { $safeLangs = 'en-US,en' }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $freshJson = '{"intl":{"accept_languages":"' + $safeLangs + '","selected_languages":"' + $safeLangs + '"}}'
+    $webrtcFrag = '"webrtc":{"ip_handling_policy":"disable_non_proxied_udp","multiple_routes_enabled":false,"nonproxied_udp_enabled":false}'
+    $intlFrag = '"intl":{"accept_languages":"' + $safeLangs + '","selected_languages":"' + $safeLangs + '"}'
+    $freshJson = '{' + $intlFrag + ',' + $webrtcFrag + '}'
 
     $toWrite = $null
     if (-not (Test-Path -LiteralPath $prefPath -PathType Leaf)) {
@@ -643,7 +675,7 @@ function Update-PreferencesAcceptLang {
         try {
             $raw = [System.IO.File]::ReadAllText($prefPath, [System.Text.Encoding]::UTF8)
             $trimmed = $raw.Trim()
-            if ([string]::IsNullOrWhiteSpace($trimmed) -or -not $trimmed.StartsWith('{')) {
+            if ([string]::IsNullOrWhiteSpace($trimmed) -or -not $trimmed.StartsWith('{') -or $trimmed -eq '{}') {
                 $toWrite = $freshJson
             } else {
                 $updated = $raw
@@ -657,15 +689,25 @@ function Update-PreferencesAcceptLang {
                 }
                 if (-not $hadAccept) {
                     if ($updated -match '"intl"\s*:\s*\{\s*\}') {
-                        $updated = [regex]::Replace($updated, '"intl"\s*:\s*\{\s*\}', ('"intl":{"accept_languages":"' + $safeLangs + '","selected_languages":"' + $safeLangs + '"}'), 1)
+                        $updated = [regex]::Replace($updated, '"intl"\s*:\s*\{\s*\}', $intlFrag, 1)
                     } elseif ($updated -match '"intl"\s*:\s*\{') {
                         $updated = [regex]::Replace($updated, '"intl"\s*:\s*\{', ('"intl":{"accept_languages":"' + $safeLangs + '","selected_languages":"' + $safeLangs + '",'), 1)
-                    } elseif ($trimmed -eq '{}') {
-                        $updated = $freshJson
                     } else {
                         $idx = $updated.IndexOf('{')
-                        $updated = $updated.Substring(0, $idx + 1) + '"intl":{"accept_languages":"' + $safeLangs + '","selected_languages":"' + $safeLangs + '"},' + $updated.Substring($idx + 1)
+                        $updated = $updated.Substring(0, $idx + 1) + $intlFrag + ',' + $updated.Substring($idx + 1)
                     }
+                }
+                if ($updated -match '"webrtc"\s*:\s*\{[^{}]*\}') {
+                    $updated = [regex]::Replace($updated, '"webrtc"\s*:\s*\{[^{}]*\}', $webrtcFrag, 1)
+                } elseif ($updated -match '"webrtc"\s*:\s*\{') {
+                    if ($updated -match '"ip_handling_policy"\s*:\s*"[^"]*"') {
+                        $updated = [regex]::Replace($updated, '"ip_handling_policy"\s*:\s*"[^"]*"', '"ip_handling_policy":"disable_non_proxied_udp"')
+                    } else {
+                        $updated = [regex]::Replace($updated, '"webrtc"\s*:\s*\{', '"webrtc":{"ip_handling_policy":"disable_non_proxied_udp","multiple_routes_enabled":false,"nonproxied_udp_enabled":false,', 1)
+                    }
+                } else {
+                    $idxW = $updated.IndexOf('{')
+                    $updated = $updated.Substring(0, $idxW + 1) + $webrtcFrag + ',' + $updated.Substring($idxW + 1)
                 }
                 if ($updated -ne $raw) { $toWrite = $updated }
             }

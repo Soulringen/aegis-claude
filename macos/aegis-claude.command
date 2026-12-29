@@ -652,6 +652,7 @@ launch_protected_desktop_macos() {
     ui_badge err "Kill-Switch" "$(tr_text "Запуск Claude Desktop остановлен для защиты от утечки IP" "Claude Desktop launch stopped to prevent an IP leak")"
     return 78
   fi
+  seed_macos_desktop_webrtc_preferences
 
   detect_system_proxy
   local ptz ploc ppol
@@ -968,7 +969,7 @@ menu_texts() {
     "$(tr_text "Включает Kill-Switch против запуска без VPN, изолирует TZ/прокси и создаёт ярлыки Desktop и браузера" "Enables Kill-Switch against unproxied launches, isolates TZ/proxy, and creates Desktop & browser shortcuts")"
     "$(tr_text "Проверяет прокси перед стартом + часовой пояс региона VPN и блокировка утечки WebRTC UDP" "Verifies proxy before launch + VPN-matched timezone and WebRTC UDP leak block")"
     "$(tr_text "Проверяет прокси перед стартом + отдельный профиль без cookies личного браузера (очищается в [5])" "Verifies proxy before launch + separate profile without personal browser cookies (wiped in [5])")"
-    "$(tr_text "Удаляет machineID, ant-did, соли телеметрии и профиль браузера Aegis. Диалоги и MEMORY.md сохраняются" "Removes machineID, ant-did, telemetry salts and the Aegis browser profile. Chats and MEMORY.md are kept")"
+    "$(tr_text "Удаляет machineID, ant-did, соли, профиль браузера Aegis и изолирует прошлые сессии проектов в архив (MEMORY.md сохраняется)" "Removes machineID, ant-did, salts & Aegis browser profile, and archives old project sessions (MEMORY.md stays)")"
     "$(tr_text "Возвращает исходный PATH и файлы настроек с проверкой SHA-256" "Restores the original PATH and config files (SHA-256 verified)")"
     ""
   )

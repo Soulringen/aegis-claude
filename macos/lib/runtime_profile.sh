@@ -578,8 +578,41 @@ resolve_browser_lang_profile() {
   printf '%s|%s|%s' "$prim" "$icu" "$acc"
 }
 
+seed_macos_desktop_webrtc_preferences() {
+  # Ensures Electron/Chromium Preferences in ~/Library/Application Support/Claude/Preferences enforces disable_non_proxied_udp
+  local claude_dir="$HOME_DIR/Library/Application Support/Claude"
+  [ -d "$claude_dir" ] && [ ! -L "$claude_dir" ] || return 0
+  have perl || return 0
+  if [ -x /bin/ps ] && /bin/ps -axo comm= 2>/dev/null | grep -Eq '(^|/)Claude$'; then
+    return 0
+  fi
+  perl -e '
+    my ($p) = @ARGV;
+    exit 0 if -l $p;
+    my $wfrag = qq("webrtc":{"ip_handling_policy":"disable_non_proxied_udp","multiple_routes_enabled":false,"nonproxied_udp_enabled":false});
+    my $raw = "";
+    if (-f $p && open(my $fh, "<:raw", $p)) { local $/; $raw = <$fh>; close($fh); }
+    my $tr = $raw; $tr =~ s/^\s+|\s+$//g;
+    my $up = $raw;
+    if (!length($tr) || substr($tr, 0, 1) ne "{" || $tr eq "{}") {
+      $up = "{$wfrag}";
+    } elsif ($up =~ s/"webrtc"\s*:\s*\{[^{}]*\}/$wfrag/) {
+    } elsif ($up =~ /"webrtc"\s*:\s*\{/) {
+      if (!($up =~ s/"ip_handling_policy"\s*:\s*"[^"]*"/"ip_handling_policy":"disable_non_proxied_udp"/g)) {
+        $up =~ s/"webrtc"\s*:\s*\{/"webrtc":{"ip_handling_policy":"disable_non_proxied_udp","multiple_routes_enabled":false,"nonproxied_udp_enabled":false,/;
+      }
+    } else {
+      $up =~ s/\{/\{$wfrag,/;
+    }
+    if ($up ne $raw) {
+      my $tmp = "$p.aegis.$$";
+      if (open(my $ofh, ">:raw", $tmp)) { print $ofh $up; close($ofh); rename($tmp, $p) or unlink($tmp); }
+    }
+  ' "$claude_dir/Preferences" 2>/dev/null || true
+}
+
 seed_macos_browser_preferences() {
-  # Surgically updates Default/Preferences intl.accept_languages when the isolated browser is not actively running
+  # Surgically updates Default/Preferences intl.accept_languages + webrtc.ip_handling_policy when the isolated browser is not actively running
   local prof_dir="$1" accept_langs="$2"
   [ -n "$prof_dir" ] || return 0
   have perl || return 0
@@ -607,26 +640,34 @@ seed_macos_browser_preferences() {
     exit 0 if -l $p;
     $accept_langs =~ s/[^A-Za-z0-9,_-]//g;
     $accept_langs = "en-US,en" unless length($accept_langs);
-    my $fresh = qq({"intl":{"accept_languages":"$accept_langs","selected_languages":"$accept_langs"}});
+    my $ifrag = qq("intl":{"accept_languages":"$accept_langs","selected_languages":"$accept_langs"});
+    my $wfrag = qq("webrtc":{"ip_handling_policy":"disable_non_proxied_udp","multiple_routes_enabled":false,"nonproxied_udp_enabled":false});
+    my $fresh = qq({$ifrag,$wfrag});
     my $raw = "";
     if (-f $p && open(my $fh, "<:raw", $p)) {
       local $/; $raw = <$fh>; close($fh);
     }
     my $tr = $raw; $tr =~ s/^\s+|\s+$//g;
     my $up = $raw;
-    if (!length($tr) || substr($tr, 0, 1) ne "{") {
+    if (!length($tr) || substr($tr, 0, 1) ne "{" || $tr eq "{}") {
       $up = $fresh;
     } else {
       my $had = ($up =~ s/"accept_languages"\s*:\s*"[^"]*"/"accept_languages":"$accept_langs"/g);
       $up =~ s/"selected_languages"\s*:\s*"[^"]*"/"selected_languages":"$accept_langs"/g;
       if (!$had) {
-        if ($up =~ s/"intl"\s*:\s*\{\s*\}/"intl":{"accept_languages":"$accept_langs","selected_languages":"$accept_langs"}/) {
+        if ($up =~ s/"intl"\s*:\s*\{\s*\}/$ifrag/) {
         } elsif ($up =~ s/"intl"\s*:\s*\{/"intl":{"accept_languages":"$accept_langs","selected_languages":"$accept_langs",/) {
-        } elsif ($tr eq "{}") {
-          $up = $fresh;
         } else {
-          $up =~ s/\{/\{"intl":\{"accept_languages":"$accept_langs","selected_languages":"$accept_langs"\},/;
+          $up =~ s/\{/\{$ifrag,/;
         }
+      }
+      if ($up =~ s/"webrtc"\s*:\s*\{[^{}]*\}/$wfrag/) {
+      } elsif ($up =~ /"webrtc"\s*:\s*\{/) {
+        if (!($up =~ s/"ip_handling_policy"\s*:\s*"[^"]*"/"ip_handling_policy":"disable_non_proxied_udp"/g)) {
+          $up =~ s/"webrtc"\s*:\s*\{/"webrtc":{"ip_handling_policy":"disable_non_proxied_udp","multiple_routes_enabled":false,"nonproxied_udp_enabled":false,/;
+        }
+      } else {
+        $up =~ s/\{/\{$wfrag,/;
       }
     }
     if ($up ne $raw) {
@@ -1377,7 +1418,7 @@ if "$PERL_BIN" -e '
   exit 0
 fi
 
-# Cold start: remove stale DevToolsActivePort, surgically seed Default/Preferences accept_languages, open about:blank
+# Cold start: remove stale DevToolsActivePort, surgically seed Default/Preferences accept_languages + webrtc policy, open about:blank
 rm -f "$PROFILE_DIR/DevToolsActivePort"
 "$PERL_BIN" -e '
   my ($prof_dir, $accept_langs) = @ARGV;
@@ -1387,26 +1428,34 @@ rm -f "$PROFILE_DIR/DevToolsActivePort"
   exit 0 if -l $p;
   $accept_langs =~ s/[^A-Za-z0-9,_-]//g;
   $accept_langs = "en-US,en" unless length($accept_langs);
-  my $fresh = qq({"intl":{"accept_languages":"$accept_langs","selected_languages":"$accept_langs"}});
+  my $ifrag = qq("intl":{"accept_languages":"$accept_langs","selected_languages":"$accept_langs"});
+  my $wfrag = qq("webrtc":{"ip_handling_policy":"disable_non_proxied_udp","multiple_routes_enabled":false,"nonproxied_udp_enabled":false});
+  my $fresh = qq({$ifrag,$wfrag});
   my $raw = "";
   if (-f $p && open(my $fh, "<:raw", $p)) {
     local $/; $raw = <$fh>; close($fh);
   }
   my $tr = $raw; $tr =~ s/^\s+|\s+$//g;
   my $up = $raw;
-  if (!length($tr) || substr($tr, 0, 1) ne "{") {
+  if (!length($tr) || substr($tr, 0, 1) ne "{" || $tr eq "{}") {
     $up = $fresh;
   } else {
     my $had = ($up =~ s/"accept_languages"\s*:\s*"[^"]*"/"accept_languages":"$accept_langs"/g);
     $up =~ s/"selected_languages"\s*:\s*"[^"]*"/"selected_languages":"$accept_langs"/g;
     if (!$had) {
-      if ($up =~ s/"intl"\s*:\s*\{\s*\}/"intl":{"accept_languages":"$accept_langs","selected_languages":"$accept_langs"}/) {
+      if ($up =~ s/"intl"\s*:\s*\{\s*\}/$ifrag/) {
       } elsif ($up =~ s/"intl"\s*:\s*\{/"intl":{"accept_languages":"$accept_langs","selected_languages":"$accept_langs",/) {
-      } elsif ($tr eq "{}") {
-        $up = $fresh;
       } else {
-        $up =~ s/\{/\{"intl":\{"accept_languages":"$accept_langs","selected_languages":"$accept_langs"\},/;
+        $up =~ s/\{/\{$ifrag,/;
       }
+    }
+    if ($up =~ s/"webrtc"\s*:\s*\{[^{}]*\}/$wfrag/) {
+    } elsif ($up =~ /"webrtc"\s*:\s*\{/) {
+      if (!($up =~ s/"ip_handling_policy"\s*:\s*"[^"]*"/"ip_handling_policy":"disable_non_proxied_udp"/g)) {
+        $up =~ s/"webrtc"\s*:\s*\{/"webrtc":{"ip_handling_policy":"disable_non_proxied_udp","multiple_routes_enabled":false,"nonproxied_udp_enabled":false,/;
+      }
+    } else {
+      $up =~ s/\{/\{$wfrag,/;
     }
   }
   if ($up ne $raw) {
@@ -1778,6 +1827,7 @@ install_macos_runtime_profile() {
 
   local desk_launcher=""
   if [ -d "/Applications/Claude.app" ] || [ -d "$HOME_DIR/Applications/Claude.app" ]; then
+    seed_macos_desktop_webrtc_preferences
     desk_launcher="$RUNTIME_DIR/Launch-ClaudeDesktop.command"
     backup_track_file "$desk_launcher"
     write_macos_desktop_launcher "$desk_launcher" "$NET_TZ" "$NET_LOCALE" "$NET_ROUTE" "$SYS_PROXY_CFG" "$SYS_PROXY_HTTPS"

@@ -7,7 +7,10 @@
   Prints the plan and deletes nothing unless you choose 1 (or pass -Apply).
   The next launch recreates machineID, userID, ant-did, the device registry,
   telemetry salts, and Chromium storage.
-  Local chat transcripts and project memory (MEMORY.md) are kept.
+  Previous-account session transcripts (.jsonl / claude-code-sessions /
+  local-agent-mode-sessions) are moved to an archive outside Claude so opening
+  the same project folder on a new account never leaks old OrgUUID / sessionId,
+  while project memory (MEMORY.md, sanitized of originSessionId) is kept in place.
 
   The Squirrel install under %LOCALAPPDATA%\AnthropicClaude is kept
   (claude.exe stays). Windows locale, timezone, public IP, and Chrome/Edge
@@ -316,25 +319,44 @@ function Get-ClaudeServices {
     )
 }
 
-function Stop-ClaudeServices {
+function Stop-ClaudeServicesAndProcesses {
     param([switch]$NoElevationPrompt)
 
-    $running = @(Get-ClaudeServices)
-    if ($running.Count -eq 0) { return }
-
-    foreach ($svc in $running) {
+    $runningSvcs = @(Get-ClaudeServices)
+    foreach ($svc in $runningSvcs) {
         Write-AegisStep ((Select-Text 'Остановка службы ' 'Stopping service ') + $svc.Name)
         Stop-Service -Name $svc.Name -Force -ErrorAction SilentlyContinue
     }
 
-    $stillRunning = @(Get-ClaudeServices)
-    if ($stillRunning.Count -eq 0) { return }
+    $runningProcs = @(Get-ClaudeProcesses)
+    foreach ($proc in $runningProcs) {
+        Write-AegisStep ((Select-Text 'Остановка процесса ' 'Stopping process ') + ('{0} · PID {1}' -f $proc.Name, $proc.ProcessId))
+        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    if ($runningProcs.Count -gt 0) {
+        Start-Sleep -Milliseconds 1200
+    }
+
+    $stillSvcs = @(Get-ClaudeServices)
+    $stillProcs = @(Get-ClaudeProcesses)
+    if ($stillSvcs.Count -eq 0 -and $stillProcs.Count -eq 0) { return }
 
     if (-not (Test-IsAdmin) -and -not $NoElevationPrompt) {
-        $names = @($stillRunning | ForEach-Object { $_.Name })
-        Write-AegisNote ((Select-Text 'Запрос прав администратора для остановки служб: ' 'Requesting Administrator rights to stop services: ') + ($names -join ', ')) 'warn' 'warn'
-        $escapedNames = @($names | ForEach-Object { "'" + ($_.Replace("'", "''")) + "'" }) -join ', '
-        $cmd = "Stop-Service -Name @($escapedNames) -Force -ErrorAction SilentlyContinue"
+        $reasons = New-Object System.Collections.Generic.List[string]
+        foreach ($s in $stillSvcs) { [void]$reasons.Add($s.Name) }
+        foreach ($p in $stillProcs) { [void]$reasons.Add(('{0} (PID {1})' -f $p.Name, $p.ProcessId)) }
+        Write-AegisNote ((Select-Text 'Запрос прав администратора для остановки защищённых процессов/служб: ' 'Requesting Administrator rights to stop elevated processes/services: ') + ($reasons -join ', ')) 'warn' 'warn'
+
+        $cmdParts = New-Object System.Collections.Generic.List[string]
+        if ($stillSvcs.Count -gt 0) {
+            $escapedNames = @($stillSvcs | ForEach-Object { "'" + ($_.Name.Replace("'", "''")) + "'" }) -join ', '
+            [void]$cmdParts.Add("Stop-Service -Name @($escapedNames) -Force -ErrorAction SilentlyContinue")
+        }
+        if ($stillProcs.Count -gt 0) {
+            $pidsText = @($stillProcs | ForEach-Object { [int]$_.ProcessId }) -join ', '
+            [void]$cmdParts.Add("Stop-Process -Id @($pidsText) -Force -ErrorAction SilentlyContinue")
+        }
+        $cmd = $cmdParts -join '; '
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
         $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         try {
@@ -345,13 +367,17 @@ function Stop-ClaudeServices {
     }
 
     for ($i = 0; $i -lt 10; $i++) {
-        $stillRunning = @(Get-ClaudeServices)
-        if ($stillRunning.Count -eq 0) { return }
+        $stillSvcs = @(Get-ClaudeServices)
+        $stillProcs = @(Get-ClaudeProcesses)
+        if ($stillSvcs.Count -eq 0 -and $stillProcs.Count -eq 0) { return }
         Start-Sleep -Milliseconds 500
     }
 
-    foreach ($svc in $stillRunning) {
+    foreach ($svc in $stillSvcs) {
         Write-AegisNote ((Select-Text 'Не удалось остановить службу {0} ({1}) — нужны права администратора.' 'Could not stop service {0} ({1}) — Administrator rights are required.') -f $svc.Name, $svc.Status) 'warn' 'warn'
+    }
+    foreach ($proc in $stillProcs) {
+        Write-AegisNote ((Select-Text 'Не удалось завершить процесс {0} (PID {1}) — закройте Claude в трее и повторите.' 'Could not stop process {0} (PID {1}) — quit Claude from the system tray and retry.') -f $proc.Name, $proc.ProcessId) 'warn' 'warn'
     }
 }
 
@@ -396,30 +422,53 @@ function Remove-Target {
     return -not (Test-Path -LiteralPath $Path)
 }
 
+function Remove-JsonUuidNodesRecursive {
+    param(
+        $Node,
+        [regex]$UuidRegex
+    )
+    if ($null -eq $Node -or $Node -is [string] -or $Node -is [ValueType]) { return }
+    if ($Node -is [System.Collections.IEnumerable] -and -not ($Node -is [PSCustomObject])) {
+        foreach ($item in $Node) {
+            Remove-JsonUuidNodesRecursive -Node $item -UuidRegex $UuidRegex
+        }
+        return
+    }
+    $props = @($Node.PSObject.Properties)
+    foreach ($prop in $props) {
+        if ($UuidRegex.IsMatch($prop.Name)) {
+            $Node.PSObject.Properties.Remove($prop.Name)
+        } elseif ($prop.Value -is [string] -and $UuidRegex.IsMatch($prop.Value)) {
+            $Node.PSObject.Properties.Remove($prop.Name)
+        } else {
+            Remove-JsonUuidNodesRecursive -Node $prop.Value -UuidRegex $UuidRegex
+        }
+    }
+}
+
 function Clear-DesktopIdentityFields {
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) { return $true }
     if (-not (Test-Path -LiteralPath $Path)) { return $true }
-    $uuidPattern = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+    $uuidRegex = [regex]'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
     try {
         $config = Read-Utf8Json $Path
         $prefs = Get-JsonProp $config 'preferences'
         if ($null -ne $prefs) {
             $names = @($prefs.PSObject.Properties.Name)
             foreach ($name in $names) {
-                if ($name -eq 'remoteToolsDeviceName' -or $name -like '*ByAccount' -or $name -match $uuidPattern) {
+                if (
+                    $name -eq 'remoteToolsDeviceName' -or
+                    $name -eq 'epitaxyPrefs' -or
+                    $name -like 'keptLaunch*' -or
+                    $name -like '*ByAccount' -or
+                    $name -in @('launchPreviewSessionScopedSessions', 'launchPreviewJarsToDelete') -or
+                    $uuidRegex.IsMatch($name)
+                ) {
                     $prefs.PSObject.Properties.Remove($name)
                 }
             }
-            $epitaxy = Get-JsonProp $prefs 'epitaxyPrefs'
-            if ($null -ne $epitaxy) {
-                $epNames = @($epitaxy.PSObject.Properties.Name)
-                foreach ($epName in $epNames) {
-                    if ($epName -match $uuidPattern -or $epName -in @('dframe-code-sections', 'epitaxy-serene-whistle-decided', 'epitaxy-split-suggestion')) {
-                        $epitaxy.PSObject.Properties.Remove($epName)
-                    }
-                }
-            }
+            Remove-JsonUuidNodesRecursive -Node $prefs -UuidRegex $uuidRegex
         }
         $json = $config | ConvertTo-Json -Depth 30
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -431,9 +480,161 @@ function Clear-DesktopIdentityFields {
     }
 }
 
+function Initialize-CleanWebRtcPreferences {
+    param([string]$DesktopRoot)
+    if ([string]::IsNullOrWhiteSpace($DesktopRoot)) { return }
+    if (-not (Test-Path -LiteralPath $DesktopRoot -PathType Container)) { return }
+    $prefPath = Join-Path $DesktopRoot 'Preferences'
+    try {
+        $seedJson = '{"webrtc":{"ip_handling_policy":"disable_non_proxied_udp","multiple_routes_enabled":false,"nonproxied_udp_enabled":false}}'
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($prefPath, $seedJson, $utf8NoBom)
+    } catch {}
+}
+
+function Clear-ProjectMemorySessionIds {
+    param([string]$ProjectsRoot)
+    if ([string]::IsNullOrWhiteSpace($ProjectsRoot)) { return 0 }
+    if (-not (Test-Path -LiteralPath $ProjectsRoot -PathType Container)) { return 0 }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $scrubbed = 0
+    $mdFiles = @(Get-ChildItem -LiteralPath $ProjectsRoot -Recurse -Filter '*.md' -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match '\\memory\\' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+    foreach ($mf in $mdFiles) {
+        try {
+            $raw = [System.IO.File]::ReadAllText($mf.FullName, [System.Text.Encoding]::UTF8)
+            $cleaned = [regex]::Replace($raw, '(?m)^[ \t]*(originSessionId|accountUuid|organizationUuid)[ \t]*:[^\r\n]*\r?\n', '')
+            if ($cleaned -ne $raw) {
+                [System.IO.File]::WriteAllText($mf.FullName, $cleaned, $utf8NoBom)
+                $scrubbed++
+            }
+        } catch {}
+    }
+    return $scrubbed
+}
+
+function Get-SessionArchivePlan {
+    param(
+        [string]$ClaudeHomeDir,
+        [string[]]$DesktopRootDirs
+    )
+    $plan = New-Object System.Collections.Generic.List[object]
+
+    $rootIdx = 0
+    foreach ($dRoot in $DesktopRootDirs) {
+        $rootIdx++
+        if ([string]::IsNullOrWhiteSpace($dRoot) -or -not (Test-Path -LiteralPath $dRoot -PathType Container)) { continue }
+        $prefix = if ($rootIdx -eq 1) { 'desktop' } else { "msix-$rootIdx" }
+        foreach ($sDir in @('claude-code-sessions', 'local-agent-mode-sessions')) {
+            $src = Join-Path $dRoot $sDir
+            if (-not (Test-Path -LiteralPath $src)) { continue }
+            $item = Get-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue
+            if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            $hasChildren = @(Get-ChildItem -LiteralPath $src -Force -ErrorAction SilentlyContinue).Count -gt 0
+            if ($hasChildren) {
+                [void]$plan.Add([PSCustomObject]@{
+                    Source  = $src
+                    RelDest = "$prefix-$sDir"
+                    Size    = (Get-ByteLength $src)
+                    Label   = $src
+                })
+            }
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ClaudeHomeDir) -and (Test-Path -LiteralPath $ClaudeHomeDir -PathType Container)) {
+        foreach ($cSub in @('sessions', 'file-history')) {
+            $src = Join-Path $ClaudeHomeDir $cSub
+            if (-not (Test-Path -LiteralPath $src)) { continue }
+            $item = Get-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue
+            if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            $hasChildren = @(Get-ChildItem -LiteralPath $src -Force -ErrorAction SilentlyContinue).Count -gt 0
+            if ($hasChildren) {
+                [void]$plan.Add([PSCustomObject]@{
+                    Source  = $src
+                    RelDest = "cli-$cSub"
+                    Size    = (Get-ByteLength $src)
+                    Label   = $src
+                })
+            }
+        }
+
+        $projRoot = Join-Path $ClaudeHomeDir 'projects'
+        if (Test-Path -LiteralPath $projRoot -PathType Container) {
+            foreach ($pdir in @(Get-ChildItem -LiteralPath $projRoot -Directory -Force -ErrorAction SilentlyContinue)) {
+                if ($pdir.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                if ($pdir.Name -like '*scratch-workspaces*') {
+                    [void]$plan.Add([PSCustomObject]@{
+                        Source  = $pdir.FullName
+                        RelDest = (Join-Path 'cli-projects' $pdir.Name)
+                        Size    = (Get-ByteLength $pdir.FullName)
+                        Label   = $pdir.FullName
+                    })
+                    continue
+                }
+                $memDir = Join-Path $pdir.FullName 'memory'
+                $hasMemoryFiles = (Test-Path -LiteralPath $memDir -PathType Container) -and (
+                    @(Get-ChildItem -LiteralPath $memDir -Recurse -File -Force -ErrorAction SilentlyContinue).Count -gt 0
+                )
+                if (-not $hasMemoryFiles) {
+                    $childrenCount = @(Get-ChildItem -LiteralPath $pdir.FullName -Force -ErrorAction SilentlyContinue).Count
+                    if ($childrenCount -gt 0) {
+                        [void]$plan.Add([PSCustomObject]@{
+                            Source  = $pdir.FullName
+                            RelDest = (Join-Path 'cli-projects' $pdir.Name)
+                            Size    = (Get-ByteLength $pdir.FullName)
+                            Label   = $pdir.FullName
+                        })
+                    }
+                } else {
+                    foreach ($child in @(Get-ChildItem -LiteralPath $pdir.FullName -Force -ErrorAction SilentlyContinue)) {
+                        if ($child.Name -ieq 'memory') { continue }
+                        if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                        [void]$plan.Add([PSCustomObject]@{
+                            Source  = $child.FullName
+                            RelDest = (Join-Path (Join-Path 'cli-projects' $pdir.Name) $child.Name)
+                            Size    = (Get-ByteLength $child.FullName)
+                            Label   = $child.FullName
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    return @($plan.ToArray())
+}
+
+function Move-ArchivePlanItem {
+    param(
+        [string]$Source,
+        [string]$Destination
+    )
+    if (-not (Test-Path -LiteralPath $Source)) { return $true }
+    $item = Get-Item -LiteralPath $Source -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return $true }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        Write-AegisNote ((Select-Text 'Пропущена символическая ссылка: ' 'Skipped reparse point: ') + $Source) 'warn' 'warn'
+        return $false
+    }
+    try {
+        $parent = Split-Path -Parent $Destination
+        if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null
+        }
+        Move-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+        return (-not (Test-Path -LiteralPath $Source))
+    } catch {
+        return $false
+    }
+}
+
 $DesktopIdentityNames = @(
     'ant-did', 'ant-device-registry.json', 'ant-device-key-generation.json',
     'remote-control-state.json', 'ccd-ids.json', 'ccd-session-presets.json', 'ccd-session-secrets',
+    'ccd-limit-auto-resume.json', 'clear-organizations.json', 'cli-session-handles.key',
+    'previous-profile-additions.json', 'remote-file-download-parts.json', 'slate-mooring.json',
+    'last-good-load.json', 'artifact-apps-installed-win32.json',
     'config.json', 'config.json.journal', 'plan-usage-history.json',
     'buddy-tokens.json', 'ssh-remote-server-state.json',
     'cowork-enabled-cli-ops.json', 'cowork-memory-resets.json', 'cowork-clientdata-cache.json',
@@ -445,12 +646,14 @@ $DesktopIdentityNames = @(
     'projects-sent-to-a-session-host.json', 'msal-cache.json', 'msal_token_cache.json', 'tokens.json',
     'window-state.json', 'design',
     'spaces-present', 'rpm', 'plugin-list', 'git-shadow', 'pending-uploads', 'preview-last-frames', 'side-session-notes',
+    'scratch-workspaces', 'scheduled-task-grants', 'downloads-under-way',
     'Preferences', 'Local State', 'DIPS', 'DIPS-wal', 'SharedStorage', 'SharedStorage-wal',
     'InterestGroups', 'InterestGroups-wal', 'declarative_performance_observer.db',
     'declarative_performance_observer.db-journal', 'fcache'
 )
 $DesktopChromiumNames = @(
     'Network', 'Local Storage', 'Session Storage', 'IndexedDB', 'WebStorage', 'shared_proto_db',
+    'Extension State',
     'sentry', 'logs', 'Cache', 'Code Cache', 'GPUCache', 'GPUPersistentCache', 'GrShaderCache', 'ShaderCache',
     'DawnGraphiteCache', 'DawnWebGPUCache',
     'blob_storage', 'Crashpad', 'Partitions', 'File System', 'VideoDecodeStats', 'Shared Dictionary',
@@ -463,7 +666,13 @@ function Add-DesktopDataTargets {
     foreach ($name in $DesktopChromiumNames) { Add-UniquePath -List $List -Path (Join-Path $Root $name) }
     if (Test-Path -LiteralPath $Root) {
         Get-ChildItem -LiteralPath $Root -Force -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like 'config.json.corrupt-*' -or $_.Name -like 'memory-migration-state.json.corrupt-*' } |
+            Where-Object {
+                $_.Name -ne 'claude_desktop_config.json' -and (
+                    $_.Name -like '*.json' -or
+                    $_.Name -like '*.key' -or
+                    $_.Name -like '*.corrupt-*'
+                )
+            } |
             ForEach-Object { Add-UniquePath -List $List -Path $_.FullName }
     }
 }
@@ -483,24 +692,18 @@ $desktop = Join-Path $env:APPDATA 'Claude'
 $configEdits = New-Object System.Collections.Generic.List[string]
 [void]$configEdits.Add((Join-Path $desktop 'claude_desktop_config.json'))
 
-# chat and project memory folders we keep and show
+# settings.json (anti-telemetry flags) is kept in place; project MEMORY.md stays in ~/.claude/projects/*/memory/
 $keptPaths = New-Object System.Collections.Generic.List[string]
-foreach ($p in @(
-    (Join-Path $claudeHome 'projects'),
-    (Join-Path $claudeHome 'sessions'),
-    (Join-Path $claudeHome 'file-history'),
-    (Join-Path $claudeHome 'settings.json'),
-    (Join-Path $desktop 'claude-code-sessions'),
-    (Join-Path $desktop 'local-agent-mode-sessions')
-)) { [void]$keptPaths.Add($p) }
+[void]$keptPaths.Add((Join-Path $claudeHome 'settings.json'))
 
-# desktop data roots for the markers display
+# desktop data roots for the markers display and cross-account session archiving
 $DesktopRoots = @($desktop)
 
-# CLI (~/.claude): identity, telemetry, policy stamps and caches (not chats or project memory)
+# CLI (~/.claude): identity, telemetry, policy stamps and caches (project MEMORY.md is preserved)
 foreach ($name in @(
-    '.claude.json', '.credentials.json', '.last-cleanup',
+    '.claude.json', '.credentials.json', '.last-cleanup', 'history.jsonl',
     'backups', 'cache', 'ide', 'session-env', 'telemetry', 'shell-snapshots', 'statsig', 'debug',
+    'paste-cache', 'todos', 'plans', 'tasks',
     'policy-limits.json', 'policy-limits.json.stamp.json', 'remote-settings.json'
 )) {
     Add-UniquePath -List $raw -Path (Join-Path $claudeHome $name)
@@ -549,10 +752,6 @@ if (Test-Path -LiteralPath $packageRoot) {
             if (Test-Path -LiteralPath $roaming) { $DesktopRoots += $roaming }
             Add-DesktopDataTargets -List $raw -Root $roaming
             [void]$configEdits.Add((Join-Path $roaming 'claude_desktop_config.json'))
-            foreach ($p in @(
-                (Join-Path $roaming 'claude-code-sessions'),
-                (Join-Path $roaming 'local-agent-mode-sessions')
-            )) { [void]$keptPaths.Add($p) }
             Add-UniquePath -List $raw -Path (Join-Path $lc 'Local\Claude\logs')
             Add-UniquePath -List $raw -Path (Join-Path $lc 'Local\Claude-3p')
             Add-UniquePath -List $raw -Path (Join-Path $lc 'Local\claude-cli-nodejs')
@@ -625,6 +824,9 @@ try {
 Write-AegisSection (Select-Text 'Текущие идентификаторы' 'Current identifiers')
 Show-IdentityMarkers
 
+$archivePlan = @(Get-SessionArchivePlan -ClaudeHomeDir $claudeHome -DesktopRootDirs $DesktopRoots)
+$archiveBaseRoot = Join-Path $aegisHomeDir 'archived-sessions'
+
 Write-AegisSection (Select-Text 'Будет удалено' 'Will be removed')
 if ($targets.Count -eq 0) {
     Write-AegisNote (Select-Text 'Ничего не найдено — локальные идентификаторы уже отсутствуют.' 'Nothing found — local identifiers are already absent.') 'ok' 'muted'
@@ -653,6 +855,21 @@ if ($targets.Count -eq 0) {
     Write-AegisLine ((Select-Text '  Всего: ' '  Total: ') + "$totalText · $(Format-Bytes $grandTotal)") 'bold'
 }
 
+Write-AegisSection (Select-Text 'Изоляция проектов и прошлых сессий (в архив вне Claude)' 'Project & session isolation (archived outside Claude)')
+if ($archivePlan.Count -eq 0) {
+    Write-AegisNote (Select-Text 'Старых сессий с привязкой к прошлым аккаунтам не найдено.' 'No previous-account session transcripts found.') 'ok' 'muted'
+} else {
+    $archBytes = [int64]0
+    foreach ($ap in $archivePlan) { $archBytes += [int64]$ap.Size }
+    $archCountText = Format-AegisCount $archivePlan.Count 'объект' 'объекта' 'объектов' 'item' 'items'
+    Write-AegisBadge -Status 'warn' -Label (Select-Text 'Сессии прошлых аккаунтов' 'Old account sessions') -Detail "$archCountText · $(Format-Bytes $archBytes)"
+    Write-AegisNote (
+        Select-Text `
+            "Переносятся в $archiveBaseRoot\<дата>: транскрипты диалогов не теряются, но новый аккаунт не увидит старые OrgUUID / sessionId при открытии тех же проектов." `
+            "Moved to $archiveBaseRoot\<timestamp>: chat transcripts are preserved on disk, while the new account cannot see old OrgUUID / sessionId when opening the same project folders."
+    ) 'info' 'muted'
+}
+
 $svcs = @(Get-ClaudeServices)
 $procs = @(Get-ClaudeProcesses)
 if ($svcs.Count -gt 0 -or $procs.Count -gt 0) {
@@ -671,7 +888,7 @@ foreach ($path in $keptPaths) {
     $size = Format-Bytes (Get-ByteLength $path)
     Write-AegisBadge -Status 'ok' -Label (Split-Path -Leaf $path) -Detail ('{0} · {1}' -f $size, $path)
 }
-Write-AegisBadge -Status 'ok' -Label 'MEMORY.md' -Detail (Select-Text 'Файлы памяти во всех проектах' 'Memory files in all projects')
+Write-AegisBadge -Status 'ok' -Label 'MEMORY.md' -Detail (Select-Text 'Память всех проектов сохраняется на месте (метка originSessionId старого аккаунта очищается)' 'Memory files in all projects stay in place (old-account originSessionId metadata is stripped)')
 Write-AegisBadge -Status 'ok' -Label (Select-Text 'Приложение Claude' 'Claude app') -Detail '%LOCALAPPDATA%\AnthropicClaude'
 Write-AegisBadge -Status 'ok' -Label (Select-Text 'Система' 'System') -Detail (Select-Text 'Язык, часовой пояс и IP-адрес Windows' 'Windows language, timezone and IP address')
 Write-AegisBadge -Status 'ok' -Label (Select-Text 'Основной браузер' 'Main browser') -Detail (Select-Text 'Cookies Chrome и Edge для claude.ai не затрагиваются' 'Chrome and Edge cookies for claude.ai are not touched')
@@ -692,13 +909,7 @@ if (-not $Apply) {
 }
 
 Write-AegisSection (Select-Text 'Выполнение' 'Running')
-Stop-ClaudeServices -NoElevationPrompt:($Apply -and $Force)
-$procs = @(Get-ClaudeProcesses)
-foreach ($proc in $procs) {
-    Write-AegisStep ((Select-Text 'Остановка процесса ' 'Stopping process ') + ('{0} · PID {1}' -f $proc.Name, $proc.ProcessId))
-    Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
-}
-if ($procs.Count -gt 0) { Start-Sleep -Seconds 2 }
+Stop-ClaudeServicesAndProcesses -NoElevationPrompt:($Apply -and $Force)
 
 $failed = New-Object System.Collections.Generic.List[string]
 foreach ($target in $targets) {
@@ -719,6 +930,26 @@ if ($failed.Count -gt 0) {
     }
 }
 
+if ($archivePlan.Count -gt 0) {
+    $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
+    $archiveSessionDir = Join-Path $archiveBaseRoot $stamp
+    Write-AegisStep ((Select-Text 'Изоляция сессий прошлых аккаунтов в архив ' 'Archiving previous-account sessions to ') + $archiveSessionDir)
+    foreach ($ap in $archivePlan) {
+        $destPath = Join-Path $archiveSessionDir $ap.RelDest
+        if (-not (Move-ArchivePlanItem -Source $ap.Source -Destination $destPath)) {
+            [void]$failed.Add($ap.Source)
+        }
+    }
+}
+
+$projectsDir = Join-Path $claudeHome 'projects'
+if (Test-Path -LiteralPath $projectsDir -PathType Container) {
+    $scrubbedCount = Clear-ProjectMemorySessionIds -ProjectsRoot $projectsDir
+    if ($scrubbedCount -gt 0) {
+        Write-AegisStep ((Select-Text 'Очищены метки старых сессий (originSessionId) в файлах MEMORY: ' 'Stripped old originSessionId metadata in MEMORY files: ') + $scrubbedCount)
+    }
+}
+
 Write-AegisStep (Select-Text 'Обновление claude_desktop_config.json (MCP-серверы сохраняются)' 'Updating claude_desktop_config.json (MCP servers are kept)')
 foreach ($cfg in $configEdits) {
     if (Test-Path -LiteralPath $cfg) {
@@ -726,6 +957,10 @@ foreach ($cfg in $configEdits) {
             [void]$failed.Add($cfg)
         }
     }
+}
+
+foreach ($dRoot in $DesktopRoots) {
+    Initialize-CleanWebRtcPreferences -DesktopRoot $dRoot
 }
 
 Write-AegisSection (Select-Text 'Идентификаторы после сброса' 'Identifiers after reset')

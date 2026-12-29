@@ -1108,6 +1108,33 @@ function Get-AegisRuntimeProfileStatus {
     }
 }
 
+function Set-AegisClaudeDesktopWebRtcPreferences {
+    # Ensures Electron/Chromium Preferences in %APPDATA%\Claude\Preferences enforces disable_non_proxied_udp
+    # (modern Chromium ignores --force-webrtc-ip-handling-policy on the command line and reads Preferences instead).
+    $claudeAppData = Join-Path $env:APPDATA 'Claude'
+    if (-not (Test-Path -LiteralPath $claudeAppData -PathType Container) -or (Test-AegisReparsePoint -Path $claudeAppData)) {
+        return
+    }
+    $running = @(Get-Process -Name 'claude' -ErrorAction SilentlyContinue | Where-Object {
+        try { $_.Path -and $_.Path -like '*AnthropicClaude*' } catch { $false }
+    })
+    if ($running.Count -gt 0) { return }
+
+    $prefPath = Join-Path $claudeAppData 'Preferences'
+    if ((Test-Path -LiteralPath $prefPath) -and (Test-AegisReparsePoint -Path $prefPath)) { return }
+    try {
+        $raw = if (Test-Path -LiteralPath $prefPath -PathType Leaf) {
+            [System.IO.File]::ReadAllText($prefPath, [System.Text.Encoding]::UTF8)
+        } else {
+            ''
+        }
+        $updated = Update-AegisChromiumJsonWebRtcAndIntl -RawJson $raw -SafeLangs ''
+        if ($updated -ne $raw) {
+            Write-AegisTextAtomic -Path $prefPath -Content $updated
+        }
+    } catch {}
+}
+
 function Install-AegisRuntimeProfile {
     param(
         $NetworkReport,
@@ -1175,6 +1202,7 @@ function Install-AegisRuntimeProfile {
     } elseif ($desktopInfo.Installed) {
         # Always disable unprotected Windows boot auto-start so Claude never launches before VPN/FlClash!
         $autostartDisabled = Disable-AegisClaudeWindowsAutostart -BackupSession $BackupSession
+        Set-AegisClaudeDesktopWebRtcPreferences
 
         $desktopLauncherPath = Join-Path $runtimeDir 'Launch-ClaudeDesktop.vbs'
         if ($null -ne $BackupSession) {
@@ -1351,6 +1379,7 @@ function Start-AegisProtectedDesktop {
     }
 
     # Launch Claude Desktop directly since in-process preflight already verified the route
+    Set-AegisClaudeDesktopWebRtcPreferences
     $sysProxyNow = Get-AegisSystemProxy
     $tzNow = if (-not [string]::IsNullOrWhiteSpace($status.Timezone)) { $status.Timezone } else { 'UTC' }
     $locNow = if (-not [string]::IsNullOrWhiteSpace($status.Locale)) { $status.Locale } else { 'en_US.UTF-8' }
@@ -1450,6 +1479,21 @@ function Start-AegisProtectedBrowser {
     $safeUrl = ($Url -replace '"', '')
     if ([string]::IsNullOrWhiteSpace($safeUrl)) { $safeUrl = 'https://check.aigis.help/' }
 
+    $needsRestartForWebRtc = $false
+    $brPrefFile = Join-Path (Join-Path $profDir 'Default') 'Preferences'
+    if (Test-AegisBrowserDevToolsAlive -ProfileDir $profDir) {
+        try {
+            if (Test-Path -LiteralPath $brPrefFile -PathType Leaf) {
+                $curPrefRaw = [System.IO.File]::ReadAllText($brPrefFile, [System.Text.Encoding]::UTF8)
+                if ($curPrefRaw -notmatch '"ip_handling_policy"\s*:\s*"disable_non_proxied_udp"') {
+                    $needsRestartForWebRtc = $true
+                }
+            } else {
+                $needsRestartForWebRtc = $true
+            }
+        } catch {}
+    }
+
     # Launch BrowserGuard.ps1 directly in background (avoids running preflight twice and applies CDP timezone + locale override)
     $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -1459,12 +1503,13 @@ function Start-AegisProtectedBrowser {
     $psi.CreateNoWindow = $true
     [void][System.Diagnostics.Process]::Start($psi)
     return [PSCustomObject]@{
-        Ok          = $true
-        Blocked     = $false
-        Message     = ''
-        Browser     = $browserInfo.Name
-        Timezone    = $tzLabel
-        BrowserLang = $langLabel
-        Path        = $launcherPath
+        Ok                    = $true
+        Blocked               = $false
+        Message               = ''
+        Browser               = $browserInfo.Name
+        Timezone              = $tzLabel
+        BrowserLang           = $langLabel
+        Path                  = $launcherPath
+        NeedsRestartForWebRtc = $needsRestartForWebRtc
     }
 }
