@@ -356,6 +356,320 @@ function Remove-AegisUnprotectedDesktopShortcuts {
     return $removed
 }
 
+function Protect-AegisStartMenuShortcuts {
+    param(
+        [string]$LauncherPath,
+        [string]$IconExePath = '',
+        [string]$ProgramsFolder = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($LauncherPath) -or -not (Test-Path -LiteralPath $LauncherPath -PathType Leaf)) {
+        return $false
+    }
+    if ([string]::IsNullOrWhiteSpace($ProgramsFolder)) {
+        $ProgramsFolder = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+    }
+    if (-not (Test-Path -LiteralPath $ProgramsFolder -PathType Container)) {
+        return $false
+    }
+    $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    $updated = $false
+    $candidates = @(
+        (Join-Path $ProgramsFolder 'Anthropic\Claude.lnk'),
+        (Join-Path $ProgramsFolder 'Claude.lnk'),
+        (Join-Path $ProgramsFolder 'Anthropic Claude.lnk')
+    )
+    foreach ($cand in $candidates) {
+        if (-not (Test-Path -LiteralPath $cand -PathType Leaf) -or (Test-AegisReparsePoint -Path $cand)) { continue }
+        try {
+            $wsh = New-Object -ComObject WScript.Shell
+            $sc = $wsh.CreateShortcut($cand)
+            $tp = [string]$sc.TargetPath
+            if ($tp -match '(?i)\\AnthropicClaude\\.*(claude|Update)\.exe') {
+                $sc.TargetPath = $wscriptExe
+                $sc.Arguments = "//NoLogo `"$LauncherPath`""
+                $sc.WindowStyle = 1
+                if (-not [string]::IsNullOrWhiteSpace($IconExePath) -and (Test-Path -LiteralPath $IconExePath -PathType Leaf)) {
+                    $sc.IconLocation = "$IconExePath,0"
+                }
+                $sc.Description = 'Launch Claude Desktop with Aegis Kill-Switch, timezone/locale isolation, and WebRTC UDP guard'
+                $sc.Save()
+                $updated = $true
+            }
+        } catch {}
+    }
+    return $updated
+}
+
+function Compare-AegisVersionString {
+    param(
+        [string]$Left,
+        [string]$Right
+    )
+    $cleanL = ([string]$Left).Trim() -replace '^v', '' -replace '[-+].*$', ''
+    $cleanR = ([string]$Right).Trim() -replace '^v', '' -replace '[-+].*$', ''
+    $vl = $null
+    $vr = $null
+    if ([Version]::TryParse($cleanL, [ref]$vl) -and [Version]::TryParse($cleanR, [ref]$vr)) {
+        return $vl.CompareTo($vr)
+    }
+    return [string]::Compare($cleanL, $cleanR, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-AegisDesktopMsixShieldStatus {
+    param(
+        [string]$PolicySubKey = 'SOFTWARE\Policies\Claude',
+        [string]$LocalAppDataDir = '',
+        [string]$TempDir = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($LocalAppDataDir)) { $LocalAppDataDir = $env:LOCALAPPDATA }
+    if ([string]::IsNullOrWhiteSpace($TempDir)) { $TempDir = $env:TEMP }
+
+    $policyActive = $false
+    try {
+        $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($PolicySubKey, $false)
+        if ($null -ne $rk) {
+            try {
+                $val = $rk.GetValue('disableAutoUpdates', $null)
+                if ($null -ne $val -and ([string]$val -eq '1' -or $val -eq $true)) {
+                    $policyActive = $true
+                }
+            } finally {
+                $rk.Dispose()
+            }
+        }
+    } catch {}
+
+    # Non-admin local configLibrary tier (%LOCALAPPDATA%\Claude-3p\configLibrary)
+    $localConfigActive = $false
+    $cfgLibDir = if (-not [string]::IsNullOrWhiteSpace($LocalAppDataDir)) {
+        Join-Path (Join-Path $LocalAppDataDir 'Claude-3p') 'configLibrary'
+    } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($cfgLibDir) -and (Test-Path -LiteralPath (Join-Path $cfgLibDir '_meta.json') -PathType Leaf)) {
+        $metaParsed = Read-AegisSafeJson -Path (Join-Path $cfgLibDir '_meta.json')
+        if ($metaParsed.Ok -and $null -ne $metaParsed.Data) {
+            $appId = [string](Get-AegisProp $metaParsed.Data 'appliedId' '')
+            if ($appId -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+                $cfgFile = Join-Path $cfgLibDir "$appId.json"
+                $cfgParsed = Read-AegisSafeJson -Path $cfgFile
+                if ($cfgParsed.Ok -and $null -ne $cfgParsed.Data -and [bool](Get-AegisProp $cfgParsed.Data 'disableAutoUpdates' $false)) {
+                    $localConfigActive = $true
+                }
+            }
+        }
+    }
+
+    $sentinelPath = if (-not [string]::IsNullOrWhiteSpace($LocalAppDataDir)) {
+        Join-Path (Join-Path $LocalAppDataDir 'Claude-Data') 'claude_pzs8sxrjxfjjc'
+    } else { '' }
+    $sentinelActive = (-not [string]::IsNullOrWhiteSpace($sentinelPath)) -and (Test-Path -LiteralPath $sentinelPath -PathType Leaf)
+
+    $stagedDir = if (-not [string]::IsNullOrWhiteSpace($TempDir)) { Join-Path $TempDir 'ClaudeModernInstaller' } else { '' }
+    $stagedMsixPresent = $false
+    if (-not [string]::IsNullOrWhiteSpace($stagedDir) -and (Test-Path -LiteralPath $stagedDir -PathType Container)) {
+        $stagedFiles = @(Get-ChildItem -LiteralPath $stagedDir -Force -ErrorAction SilentlyContinue)
+        if ($stagedFiles.Count -gt 0) { $stagedMsixPresent = $true }
+    }
+
+    return [PSCustomObject]@{
+        Active            = ($sentinelActive -and ($localConfigActive -or $policyActive) -and -not $stagedMsixPresent)
+        PolicyActive      = $policyActive
+        LocalConfigActive = $localConfigActive
+        SentinelActive    = $sentinelActive
+        StagedMsixPresent = $stagedMsixPresent
+        SentinelPath      = $sentinelPath
+        StagedDir         = $stagedDir
+    }
+}
+
+function Enable-AegisDesktopMsixShield {
+    param(
+        $BackupSession = $null,
+        [string]$PolicySubKey = 'SOFTWARE\Policies\Claude',
+        [string]$LocalAppDataDir = '',
+        [string]$TempDir = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($LocalAppDataDir)) { $LocalAppDataDir = $env:LOCALAPPDATA }
+    if ([string]::IsNullOrWhiteSpace($TempDir)) { $TempDir = $env:TEMP }
+
+    $sentinelDir = Join-Path $LocalAppDataDir 'Claude-Data'
+    $sentinelPath = Join-Path $sentinelDir 'claude_pzs8sxrjxfjjc'
+    $cfgLibDir = Join-Path (Join-Path $LocalAppDataDir 'Claude-3p') 'configLibrary'
+    $aegisCfgId = '00000000-ae61-4c1a-8000-000000000001'
+    $metaPath = Join-Path $cfgLibDir '_meta.json'
+    $cfgJsonPath = Join-Path $cfgLibDir "$aegisCfgId.json"
+    $stagedDir = Join-Path $TempDir 'ClaudeModernInstaller'
+
+    if ($null -ne $BackupSession) {
+        $keyExisted = $false
+        $valExisted = $false
+        $prevVal = $null
+        $prevKind = 'DWord'
+        try {
+            $rkRead = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($PolicySubKey, $false)
+            if ($null -ne $rkRead) {
+                $keyExisted = $true
+                try {
+                    $vNames = @($rkRead.GetValueNames())
+                    if ($vNames -contains 'disableAutoUpdates') {
+                        $valExisted = $true
+                        $prevVal = $rkRead.GetValue('disableAutoUpdates', $null)
+                        $prevKind = $rkRead.GetValueKind('disableAutoUpdates').ToString()
+                    }
+                } finally {
+                    $rkRead.Dispose()
+                }
+            }
+        } catch {}
+
+        $sentinelExisted = Test-Path -LiteralPath $sentinelPath
+        $metaExisted = Test-Path -LiteralPath $metaPath -PathType Leaf
+        $prevMetaRaw = if ($metaExisted) { [System.IO.File]::ReadAllText($metaPath, [System.Text.Encoding]::UTF8) } else { '' }
+        [void](Save-AegisStateSnapshot -Session $BackupSession -Name 'windows-claude-update-shield-v1' -Payload @{
+            subkey            = $PolicySubKey
+            key_existed       = $keyExisted
+            value_existed     = $valExisted
+            previous_value    = $prevVal
+            previous_kind     = $prevKind
+            sentinel_path     = $sentinelPath
+            sentinel_existed  = $sentinelExisted
+            meta_path         = $metaPath
+            meta_existed      = $metaExisted
+            previous_meta_raw = $prevMetaRaw
+            aegis_cfg_path    = $cfgJsonPath
+        })
+    }
+
+    # Best-effort HKCU\SOFTWARE\Policies\Claude (succeeds when elevated; standard users rely on configLibrary + sentinel below)
+    $policySet = $false
+    try {
+        $rkWrite = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($PolicySubKey)
+        if ($null -ne $rkWrite) {
+            try {
+                $rkWrite.SetValue('disableAutoUpdates', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+                $policySet = $true
+            } finally {
+                $rkWrite.Dispose()
+            }
+        }
+    } catch {}
+
+    # Non-admin local configLibrary tier: sets disableAutoUpdates=true without Administrator rights
+    $localConfigSet = $false
+    try {
+        if (-not (Test-Path -LiteralPath $cfgLibDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $cfgLibDir -Force | Out-Null
+        }
+        $mergedObj = [ordered]@{ disableAutoUpdates = $true }
+        if (Test-Path -LiteralPath $metaPath -PathType Leaf) {
+            $existingMeta = Read-AegisSafeJson -Path $metaPath
+            if ($existingMeta.Ok -and $null -ne $existingMeta.Data) {
+                $oldId = [string](Get-AegisProp $existingMeta.Data 'appliedId' '')
+                if ($oldId -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+                    $oldCfgPath = Join-Path $cfgLibDir "$oldId.json"
+                    $oldCfg = Read-AegisSafeJson -Path $oldCfgPath
+                    if ($oldCfg.Ok -and $null -ne $oldCfg.Data -and $null -ne $oldCfg.Data.PSObject) {
+                        foreach ($p in @($oldCfg.Data.PSObject.Properties)) {
+                            if ($p.Name -ne 'disableAutoUpdates') {
+                                $mergedObj[$p.Name] = $p.Value
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Write-AegisTextAtomic -Path $cfgJsonPath -Content (($mergedObj | ConvertTo-Json -Depth 10) + "`r`n")
+        Write-AegisTextAtomic -Path $metaPath -Content ('{"appliedId":"' + $aegisCfgId + '"}' + "`r`n")
+        $localConfigSet = $true
+    } catch {}
+
+    # 0-byte file sentinel in %LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc:
+    # Blocks [modern-installer] eligibility (`I(LOCALAPPDATA) !== null` -> "leftover_profile")
+    # while keeping `userData` in %APPDATA%\Claude (`isDirectory() === false` -> "occupied", not "moved").
+    $sentinelSet = $false
+    try {
+        if (-not (Test-Path -LiteralPath $sentinelDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $sentinelDir -Force | Out-Null
+        }
+        if (-not (Test-Path -LiteralPath $sentinelPath -PathType Container)) {
+            if (-not (Test-Path -LiteralPath $sentinelPath -PathType Leaf)) {
+                [System.IO.File]::WriteAllBytes($sentinelPath, [byte[]]@())
+            }
+            $sentinelSet = (Test-Path -LiteralPath $sentinelPath -PathType Leaf)
+        }
+    } catch {}
+
+    $stagedRemoved = $false
+    if (Test-Path -LiteralPath $stagedDir) {
+        if (-not (Test-AegisReparsePoint -Path $stagedDir)) {
+            Remove-Item -LiteralPath $stagedDir -Recurse -Force -ErrorAction SilentlyContinue
+            $stagedRemoved = (-not (Test-Path -LiteralPath $stagedDir))
+        }
+    }
+
+    return [PSCustomObject]@{
+        Ok                = ($sentinelSet -and ($localConfigSet -or $policySet))
+        PolicySet         = $policySet
+        LocalConfigSet    = $localConfigSet
+        SentinelSet       = $sentinelSet
+        StagedMsixRemoved = $stagedRemoved
+    }
+}
+
+function Restore-AegisDesktopMsixShieldState {
+    param($StateData)
+    $subKey = [string](Get-AegisProp $StateData 'subkey' 'SOFTWARE\Policies\Claude')
+    $keyExisted = [bool](Get-AegisProp $StateData 'key_existed' $false)
+    $valExisted = [bool](Get-AegisProp $StateData 'value_existed' $false)
+    $prevVal = Get-AegisProp $StateData 'previous_value' $null
+    $prevKind = [string](Get-AegisProp $StateData 'previous_kind' 'DWord')
+    $sentinelPath = [string](Get-AegisProp $StateData 'sentinel_path' '')
+    $sentinelExisted = [bool](Get-AegisProp $StateData 'sentinel_existed' $false)
+    $metaPath = [string](Get-AegisProp $StateData 'meta_path' '')
+    $metaExisted = [bool](Get-AegisProp $StateData 'meta_existed' $false)
+    $prevMetaRaw = [string](Get-AegisProp $StateData 'previous_meta_raw' '')
+    $aegisCfgPath = [string](Get-AegisProp $StateData 'aegis_cfg_path' '')
+
+    try {
+        $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey, $true)
+        if ($null -ne $rk) {
+            $remainingCount = 0
+            try {
+                if ($valExisted -and $null -ne $prevVal) {
+                    $vk = if ($prevKind -eq 'String') { [Microsoft.Win32.RegistryValueKind]::String } else { [Microsoft.Win32.RegistryValueKind]::DWord }
+                    $rk.SetValue('disableAutoUpdates', $prevVal, $vk)
+                } else {
+                    $rk.DeleteValue('disableAutoUpdates', $false)
+                }
+                $remainingCount = @($rk.GetValueNames()).Count + @($rk.GetSubKeyNames()).Count
+            } finally {
+                $rk.Dispose()
+            }
+            if (-not $keyExisted -and $remainingCount -eq 0) {
+                [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($subKey, $false)
+            }
+        }
+    } catch {}
+
+    if (-not [string]::IsNullOrWhiteSpace($aegisCfgPath) -and (Test-Path -LiteralPath $aegisCfgPath -PathType Leaf)) {
+        Remove-Item -LiteralPath $aegisCfgPath -Force -ErrorAction SilentlyContinue
+    }
+    if (-not [string]::IsNullOrWhiteSpace($metaPath)) {
+        if ($metaExisted -and -not [string]::IsNullOrWhiteSpace($prevMetaRaw)) {
+            try { Write-AegisTextAtomic -Path $metaPath -Content $prevMetaRaw } catch {}
+        } elseif (Test-Path -LiteralPath $metaPath -PathType Leaf) {
+            Remove-Item -LiteralPath $metaPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if (-not $sentinelExisted -and -not [string]::IsNullOrWhiteSpace($sentinelPath)) {
+        try {
+            if ((Test-Path -LiteralPath $sentinelPath -PathType Leaf) -and (Get-Item -LiteralPath $sentinelPath -Force).Length -eq 0) {
+                Remove-Item -LiteralPath $sentinelPath -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+}
+
 function Remove-AegisMsixClaudePackages {
     $pkgs = @(Get-AegisMsixClaudePackages)
     if ($pkgs.Count -eq 0) {
@@ -592,6 +906,7 @@ function Install-AegisStandardClaudeDesktop {
         }
         [void](Disable-AegisClaudeWindowsAutostart)
         [void](Remove-AegisUnprotectedDesktopShortcuts)
+        [void](Enable-AegisDesktopMsixShield)
 
         $installedDesk = Find-AegisClaudeDesktop
         if ($installedDesk.BlockedStore) {
@@ -641,6 +956,7 @@ function Invoke-AegisStoreToWebMigration {
         Stop-AegisClaudeDesktopProcesses
         [void](Disable-AegisClaudeWindowsAutostart)
         [void](Remove-AegisUnprotectedDesktopShortcuts)
+        [void](Enable-AegisDesktopMsixShield)
         return [PSCustomObject]@{
             Ok               = $true
             Stage            = 'reused_squirrel'
@@ -666,21 +982,45 @@ function Find-AegisClaudeDesktop {
     # 1. Check standard Squirrel install (%LOCALAPPDATA%\AnthropicClaude)
     $squirrelKind = 'none'
     $squirrelExe = ''
+    $squirrelVer = ''
     $squirrelRoot = Join-Path $env:LOCALAPPDATA 'AnthropicClaude'
     $squirrelStub = Join-Path $squirrelRoot 'claude.exe'
-    if ((Test-Path -LiteralPath $squirrelStub -PathType Leaf) -and -not (Test-AegisReparsePoint -Path $squirrelStub)) {
-        $squirrelKind = 'squirrel'
-        $squirrelExe = $squirrelStub
-    } elseif (Test-Path -LiteralPath $squirrelRoot -PathType Container) {
-        $appDirs = @(Get-ChildItem -LiteralPath $squirrelRoot -Directory -Filter 'app-*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
+    $bestVerObj = $null
+    $bestAppExe = ''
+    if (Test-Path -LiteralPath $squirrelRoot -PathType Container) {
+        $appDirs = @(Get-ChildItem -LiteralPath $squirrelRoot -Directory -Filter 'app-*' -ErrorAction SilentlyContinue)
         foreach ($d in $appDirs) {
             $cand = Join-Path $d.FullName 'claude.exe'
             if ((Test-Path -LiteralPath $cand -PathType Leaf) -and -not (Test-AegisReparsePoint -Path $cand)) {
-                $squirrelKind = 'squirrel_app'
-                $squirrelExe = $cand
-                break
+                $verPart = $d.Name.Substring(4)
+                $parsedVer = $null
+                if ([Version]::TryParse(($verPart -replace '[-+].*$', ''), [ref]$parsedVer)) {
+                    if ($null -eq $bestVerObj -or $parsedVer.CompareTo($bestVerObj) -gt 0) {
+                        $bestVerObj = $parsedVer
+                        $squirrelVer = $verPart
+                        $bestAppExe = $cand
+                    }
+                } elseif ([string]::IsNullOrWhiteSpace($bestAppExe)) {
+                    $squirrelVer = $verPart
+                    $bestAppExe = $cand
+                }
             }
         }
+    }
+    if ((Test-Path -LiteralPath $squirrelStub -PathType Leaf) -and -not (Test-AegisReparsePoint -Path $squirrelStub)) {
+        $squirrelKind = 'squirrel'
+        $squirrelExe = $squirrelStub
+    } elseif (-not [string]::IsNullOrWhiteSpace($bestAppExe)) {
+        $squirrelKind = 'squirrel_app'
+        $squirrelExe = $bestAppExe
+    }
+    if ([string]::IsNullOrWhiteSpace($squirrelVer) -and -not [string]::IsNullOrWhiteSpace($squirrelExe)) {
+        try {
+            $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($squirrelExe)
+            if (-not [string]::IsNullOrWhiteSpace($fvi.ProductVersion)) {
+                $squirrelVer = ($fvi.ProductVersion.Trim() -replace '\+.*$', '')
+            }
+        } catch {}
     }
 
     # 2. Detect forbidden Microsoft Store (MSIX) install — AppX activation bypasses TZ/WebRTC flags and hijacks claude:// OAuth
@@ -692,6 +1032,7 @@ function Find-AegisClaudeDesktop {
             SquirrelPresent = (-not [string]::IsNullOrWhiteSpace($squirrelExe))
             Kind            = 'msix_blocked'
             ExePath         = ''
+            Version         = [string]$msixPkgs[0].Version
             AppUserId       = ''
             MsixPackageName = [string]$msixPkgs[0].PackageFullName
         }
@@ -704,6 +1045,7 @@ function Find-AegisClaudeDesktop {
             SquirrelPresent = $true
             Kind            = $squirrelKind
             ExePath         = $squirrelExe
+            Version         = $squirrelVer
             AppUserId       = ''
             MsixPackageName = ''
         }
@@ -715,8 +1057,296 @@ function Find-AegisClaudeDesktop {
         SquirrelPresent = $false
         Kind            = 'none'
         ExePath         = ''
+        Version         = ''
         AppUserId       = ''
         MsixPackageName = ''
+    }
+}
+
+function Get-AegisClassicDesktopReleaseInfo {
+    param(
+        [ValidateSet('system', 'direct')]
+        [string]$RouteMode = 'direct',
+        $SysProxy = $null,
+        [string]$InstalledVersion = '',
+        [string]$MockReleasesContent = ''
+    )
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { 'arm64' } else { 'x64' }
+    $baseUrl = "https://downloads.claude.ai/releases/win32/$arch"
+    $releasesUrl = "$baseUrl/RELEASES"
+
+    if ([string]::IsNullOrWhiteSpace($InstalledVersion)) {
+        $desk = Find-AegisClaudeDesktop
+        if ($desk.Installed) { $InstalledVersion = [string]$desk.Version }
+    }
+
+    $rawText = $MockReleasesContent
+    if ([string]::IsNullOrWhiteSpace($rawText)) {
+        $args = @(
+            '-q', '--silent', '--show-error', '--fail', '--location', '--max-redirs', '3',
+            '--proto', '=https', '--tlsv1.2', '--ssl-revoke-best-effort', '--user-agent', 'AegisClaude/2.0',
+            '--connect-timeout', '4', '--max-time', '7', '--url', $releasesUrl
+        )
+        $res = Invoke-AegisCurl -Arguments $args -RouteMode $RouteMode -SysProxy $SysProxy -TimeoutMs 8500
+        if (-not $res.Ok -or [string]::IsNullOrWhiteSpace($res.Output)) {
+            return [PSCustomObject]@{
+                Ok               = $false
+                Error            = $(if (-not [string]::IsNullOrWhiteSpace($res.Error)) { $res.Error } else { 'releases_unreachable' })
+                InstalledVersion = $InstalledVersion
+                LatestVersion    = ''
+                UpdateAvailable  = $false
+                Sha1             = ''
+                FileName         = ''
+                SizeBytes        = [long]0
+                NupkgUrl         = ''
+                RawReleasesLine  = ''
+            }
+        }
+        $rawText = [string]$res.Output
+    }
+
+    if ($rawText.Length -gt 0 -and [int][char]$rawText[0] -eq 0xFEFF) {
+        $rawText = $rawText.Substring(1)
+    }
+
+    $bestVer = ''
+    $bestSha1 = ''
+    $bestFile = ''
+    $bestSize = [long]0
+    $bestLine = ''
+    foreach ($ln in ($rawText -split "`r?`n")) {
+        $trimmed = $ln.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
+        if ($trimmed.Length -gt 0 -and [int][char]$trimmed[0] -eq 0xFEFF) {
+            $trimmed = $trimmed.Substring(1).Trim()
+        }
+        if ($trimmed -match '^(?i)([0-9a-f]{40})\s+(AnthropicClaude-([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)-full\.nupkg)\s+(\d+)$') {
+            $candSha1 = $Matches[1].ToUpperInvariant()
+            $candFile = $Matches[2]
+            $candVer  = $Matches[3]
+            $candSize = [long]$Matches[4]
+            if ([string]::IsNullOrWhiteSpace($bestVer) -or (Compare-AegisVersionString -Left $candVer -Right $bestVer) -gt 0) {
+                $bestVer  = $candVer
+                $bestSha1 = $candSha1
+                $bestFile = $candFile
+                $bestSize = $candSize
+                $bestLine = "$candSha1 $candFile $candSize"
+            }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($bestVer)) {
+        return [PSCustomObject]@{
+            Ok               = $false
+            Error            = 'no_full_nupkg_in_releases'
+            InstalledVersion = $InstalledVersion
+            LatestVersion    = ''
+            UpdateAvailable  = $false
+            Sha1             = ''
+            FileName         = ''
+            SizeBytes        = [long]0
+            NupkgUrl         = ''
+            RawReleasesLine  = ''
+        }
+    }
+
+    $hasUpdate = (-not [string]::IsNullOrWhiteSpace($InstalledVersion)) -and ((Compare-AegisVersionString -Left $bestVer -Right $InstalledVersion) -gt 0)
+    return [PSCustomObject]@{
+        Ok               = $true
+        Error            = ''
+        InstalledVersion = $InstalledVersion
+        LatestVersion    = $bestVer
+        UpdateAvailable  = $hasUpdate
+        Sha1             = $bestSha1
+        FileName         = $bestFile
+        SizeBytes        = $bestSize
+        NupkgUrl         = "$baseUrl/$bestFile"
+        RawReleasesLine  = $bestLine
+    }
+}
+
+function Test-AegisClassicSquirrelNupkg {
+    param([string]$Path)
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
+        try {
+            $hasClaudeExe = $false
+            $hasAppxManifest = $false
+            foreach ($entry in $zip.Entries) {
+                $fn = $entry.FullName.Replace('\', '/')
+                if ($fn -ieq 'lib/net45/claude.exe') { $hasClaudeExe = $true }
+                if ($fn -ieq 'AppxManifest.xml') { $hasAppxManifest = $true }
+            }
+            return ($hasClaudeExe -and -not $hasAppxManifest)
+        } finally {
+            $zip.Dispose()
+        }
+    } catch {
+        return $false
+    }
+}
+
+function Update-AegisClassicClaudeDesktop {
+    param(
+        [ValidateSet('system', 'direct')]
+        [string]$RouteMode = 'direct',
+        $SysProxy = $null,
+        $ReleaseInfo = $null,
+        [scriptblock]$OnStep = $null,
+        [string]$ProtectedLauncherPath = ''
+    )
+    $squirrelRoot = Join-Path $env:LOCALAPPDATA 'AnthropicClaude'
+    $updateExe = Join-Path $squirrelRoot 'Update.exe'
+    if (-not (Test-Path -LiteralPath $updateExe -PathType Leaf) -or (Test-AegisReparsePoint -Path $updateExe)) {
+        return [PSCustomObject]@{
+            Ok      = $false
+            Error   = (Select-Text 'Не найден классический %LOCALAPPDATA%\AnthropicClaude\Update.exe' 'Classic %LOCALAPPDATA%\AnthropicClaude\Update.exe was not found')
+            Version = ''
+            ExePath = ''
+        }
+    }
+
+    if ($null -eq $ReleaseInfo -or -not $ReleaseInfo.Ok) {
+        if ($null -ne $OnStep) {
+            & $OnStep (Select-Text 'Проверка последней классической сборки Claude Desktop (.nupkg)…' 'Checking latest classic Claude Desktop release (.nupkg)…')
+        }
+        $ReleaseInfo = Get-AegisClassicDesktopReleaseInfo -RouteMode $RouteMode -SysProxy $SysProxy
+        if (-not $ReleaseInfo.Ok) {
+            return [PSCustomObject]@{
+                Ok      = $false
+                Error   = (Select-Text "Не удалось получить список релизов ($($ReleaseInfo.Error))" "Could not fetch RELEASES ($($ReleaseInfo.Error))")
+                Version = ''
+                ExePath = ''
+            }
+        }
+    }
+
+    $tmpFeedDir = Join-Path $env:TEMP ("aegis-squirrel-feed-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmpFeedDir -Force | Out-Null
+    try {
+        $nupkgPath = Join-Path $tmpFeedDir $ReleaseInfo.FileName
+        if ($null -ne $OnStep) {
+            & $OnStep (Select-Text "Скачивание классического пакета $($ReleaseInfo.FileName) через прокси (~$(Format-AegisMegabytes $ReleaseInfo.SizeBytes) МБ, без Microsoft Store)…" "Downloading classic package $($ReleaseInfo.FileName) via proxy (~$(Format-AegisMegabytes $ReleaseInfo.SizeBytes) MB, non-Store)…")
+        }
+        $dl = Invoke-AegisFileDownload -Url $ReleaseInfo.NupkgUrl -OutFile $nupkgPath -RouteMode $RouteMode -SysProxy $SysProxy
+        if (-not $dl.Ok -or -not (Test-Path -LiteralPath $nupkgPath -PathType Leaf)) {
+            return [PSCustomObject]@{
+                Ok      = $false
+                Error   = (Select-Text "Не удалось скачать пакет обновления ($($dl.Error))" "Package download failed ($($dl.Error))")
+                Version = ''
+                ExePath = ''
+            }
+        }
+
+        $fi = Get-Item -LiteralPath $nupkgPath -Force
+        if (($ReleaseInfo.SizeBytes -gt 0 -and $fi.Length -ne $ReleaseInfo.SizeBytes) -or $fi.Length -lt 62914560) {
+            return [PSCustomObject]@{
+                Ok      = $false
+                Error   = (Select-Text "Размер скачанного файла ($($fi.Length)) не совпадает с RELEASES ($($ReleaseInfo.SizeBytes))" "Downloaded file size ($($fi.Length)) does not match RELEASES ($($ReleaseInfo.SizeBytes))")
+                Version = ''
+                ExePath = ''
+            }
+        }
+
+        if ($null -ne $OnStep) {
+            & $OnStep (Select-Text 'Проверка контрольной суммы SHA-1 и структуры классического пакета (исключение MSIX)…' 'Verifying SHA-1 checksum and classic Squirrel package layout (rejecting MSIX)…')
+        }
+        $sha1Alg = [System.Security.Cryptography.SHA1]::Create()
+        $actualSha1 = ''
+        $fs = [System.IO.File]::OpenRead($nupkgPath)
+        try {
+            $hashBytes = $sha1Alg.ComputeHash($fs)
+            $actualSha1 = ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToUpperInvariant()
+        } finally {
+            $fs.Dispose()
+            $sha1Alg.Dispose()
+        }
+        if ($actualSha1 -ne $ReleaseInfo.Sha1.ToUpperInvariant()) {
+            return [PSCustomObject]@{
+                Ok      = $false
+                Error   = (Select-Text 'Контрольная сумма SHA-1 пакета не совпала — обновление остановлено' 'Package SHA-1 checksum mismatch — update aborted')
+                Version = ''
+                ExePath = ''
+            }
+        }
+        if (-not (Test-AegisClassicSquirrelNupkg -Path $nupkgPath)) {
+            return [PSCustomObject]@{
+                Ok      = $false
+                Error   = (Select-Text 'Пакет не является классической сборкой Squirrel (отсутствует lib/net45/claude.exe или найден MSIX) — обновление остановлено' 'Package is not a classic Squirrel archive (missing lib/net45/claude.exe or MSIX detected) — update aborted')
+                Version = ''
+                ExePath = ''
+            }
+        }
+
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText((Join-Path $tmpFeedDir 'RELEASES'), ($ReleaseInfo.RawReleasesLine + "`n"), $utf8NoBom)
+
+        if ($null -ne $OnStep) {
+            & $OnStep (Select-Text "Закрытие Claude Desktop и локальное обновление до v$($ReleaseInfo.LatestVersion) (вход в аккаунт и настройки сохраняются)…" "Closing Claude Desktop and applying local update to v$($ReleaseInfo.LatestVersion) (sign-in & settings preserved)…")
+        }
+        Stop-AegisClaudeDesktopProcesses
+
+        $updProc = Start-Process -FilePath $updateExe -ArgumentList @('--update', $tmpFeedDir) -WindowStyle Hidden -PassThru -ErrorAction Stop
+        if (-not $updProc.WaitForExit(300000)) {
+            try { $updProc.Kill() } catch {}
+            return [PSCustomObject]@{
+                Ok      = $false
+                Error   = (Select-Text 'Превышено время ожидания Update.exe (5 мин)' 'Update.exe timed out (5 min)')
+                Version = ''
+                ExePath = ''
+            }
+        }
+        if ($updProc.ExitCode -ne 0) {
+            return [PSCustomObject]@{
+                Ok      = $false
+                Error   = (Select-Text "Update.exe завершился с кодом $($updProc.ExitCode)" "Update.exe exited with code $($updProc.ExitCode)")
+                Version = ''
+                ExePath = ''
+            }
+        }
+
+        $newExe = Join-Path (Join-Path $squirrelRoot "app-$($ReleaseInfo.LatestVersion)") 'claude.exe'
+        if (Test-Path -LiteralPath $newExe -PathType Leaf) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $newExe -ErrorAction SilentlyContinue
+            $subj = if ($null -ne $sig -and $null -ne $sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }
+            if ($null -eq $sig -or $sig.Status -ne 'Valid' -or $subj -notmatch '(?i)Anthropic') {
+                return [PSCustomObject]@{
+                    Ok      = $false
+                    Error   = (Select-Text 'Цифровая подпись обновлённого claude.exe не прошла проверку' 'Updated claude.exe failed digital signature verification')
+                    Version = ''
+                    ExePath = ''
+                }
+            }
+        }
+
+        # Re-harden immediately without touching %APPDATA%\Claude\Network\Cookies so login persists!
+        Stop-AegisClaudeDesktopProcesses
+        [void](Disable-AegisClaudeWindowsAutostart)
+        [void](Remove-AegisUnprotectedDesktopShortcuts)
+        [void](Enable-AegisDesktopMsixShield)
+        Set-AegisClaudeDesktopWebRtcPreferences
+
+        $afterDesk = Find-AegisClaudeDesktop
+        if (-not [string]::IsNullOrWhiteSpace($ProtectedLauncherPath) -and $afterDesk.Installed) {
+            [void](Protect-AegisStartMenuShortcuts -LauncherPath $ProtectedLauncherPath -IconExePath $afterDesk.ExePath)
+        }
+
+        return [PSCustomObject]@{
+            Ok      = $afterDesk.Installed
+            Error   = $(if ($afterDesk.Installed) { '' } else { Select-Text 'После обновления классический claude.exe не обнаружен' 'Classic claude.exe was not found after update' })
+            Version = $afterDesk.Version
+            ExePath = $afterDesk.ExePath
+        }
+    } catch {
+        return [PSCustomObject]@{
+            Ok      = $false
+            Error   = $_.Exception.Message
+            Version = ''
+            ExePath = ''
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmpFeedDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -898,10 +1528,10 @@ function New-AegisDesktopLauncherContent {
     )
     $preflightPath = Join-Path (Join-Path (Get-AegisHome) 'runtime') 'Preflight.ps1'
     $lines = New-Object System.Collections.Generic.List[string]
-    [void]$lines.Add("' aegis-desktop-launcher-v2")
+    [void]$lines.Add("' aegis-desktop-launcher-v3")
     [void]$lines.Add("' aegis-preflight-guard-v1")
     [void]$lines.Add('Option Explicit')
-    [void]$lines.Add('Dim sh, fso, env, cmd, psExe, pfScript, pfCmd, rc')
+    [void]$lines.Add('Dim sh, fso, env, cmd, psExe, pfScript, pfCmd, rc, msixTmp')
     [void]$lines.Add('Set sh = CreateObject("WScript.Shell")')
     [void]$lines.Add('Set fso = CreateObject("Scripting.FileSystemObject")')
     [void]$lines.Add('psExe = sh.ExpandEnvironmentStrings("%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe")')
@@ -913,6 +1543,10 @@ function New-AegisDesktopLauncherContent {
     [void]$lines.Add('pfCmd = """" & psExe & """ -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & pfScript & """ -Mode gui -App ""Claude Desktop"""')
     [void]$lines.Add('rc = sh.Run(pfCmd, 0, True)')
     [void]$lines.Add('If rc <> 0 Then WScript.Quit rc')
+    [void]$lines.Add('msixTmp = sh.ExpandEnvironmentStrings("%TEMP%\ClaudeModernInstaller")')
+    [void]$lines.Add('On Error Resume Next')
+    [void]$lines.Add('If fso.FolderExists(msixTmp) Then fso.DeleteFolder msixTmp, True')
+    [void]$lines.Add('On Error GoTo 0')
     [void]$lines.Add('Set env = sh.Environment("PROCESS")')
     [void]$lines.Add(('env("TZ") = "{0}"' -f (Escape-VbsString $Timezone)))
     [void]$lines.Add(('env("LANG") = "{0}"' -f (Escape-VbsString $Locale)))
@@ -1200,8 +1834,9 @@ function Install-AegisRuntimeProfile {
             Remove-Item -LiteralPath $staleLnk -Force -ErrorAction SilentlyContinue
         }
     } elseif ($desktopInfo.Installed) {
-        # Always disable unprotected Windows boot auto-start so Claude never launches before VPN/FlClash!
+        # Always disable unprotected Windows boot auto-start & block [modern-installer] MSIX auto-migration!
         $autostartDisabled = Disable-AegisClaudeWindowsAutostart -BackupSession $BackupSession
+        $msixShieldRes = Enable-AegisDesktopMsixShield -BackupSession $BackupSession
         Set-AegisClaudeDesktopWebRtcPreferences
 
         $desktopLauncherPath = Join-Path $runtimeDir 'Launch-ClaudeDesktop.vbs'
@@ -1210,6 +1845,7 @@ function Install-AegisRuntimeProfile {
         }
         $deskContent = New-AegisDesktopLauncherContent -DesktopInfo $desktopInfo -Timezone $tz -Locale $locale -NetworkPolicy $policy -SysProxy $sysProxy
         Write-AegisVbsAtomic -Path $desktopLauncherPath -Content $deskContent
+        [void](Protect-AegisStartMenuShortcuts -LauncherPath $desktopLauncherPath -IconExePath $desktopInfo.ExePath)
 
         $desktopFolder = [Environment]::GetFolderPath('Desktop')
         $lnkPath = if (-not [string]::IsNullOrWhiteSpace($desktopFolder)) { Join-Path $desktopFolder 'Claude (Aegis Protected).lnk' } else { '' }
@@ -1349,7 +1985,7 @@ function Start-AegisProtectedDesktop {
     if (-not $needsWrite) {
         try {
             $existingVbs = [System.IO.File]::ReadAllText($launcherPath, [System.Text.Encoding]::Unicode)
-            if ($existingVbs -notmatch 'aegis-preflight-guard-v1') { $needsWrite = $true }
+            if ($existingVbs -notmatch 'aegis-preflight-guard-v1' -or $existingVbs -notmatch 'aegis-desktop-launcher-v3') { $needsWrite = $true }
         } catch { $needsWrite = $true }
     }
 
@@ -1379,6 +2015,8 @@ function Start-AegisProtectedDesktop {
     }
 
     # Launch Claude Desktop directly since in-process preflight already verified the route
+    [void](Enable-AegisDesktopMsixShield)
+    [void](Protect-AegisStartMenuShortcuts -LauncherPath $launcherPath -IconExePath $desktopInfo.ExePath)
     Set-AegisClaudeDesktopWebRtcPreferences
     $sysProxyNow = Get-AegisSystemProxy
     $tzNow = if (-not [string]::IsNullOrWhiteSpace($status.Timezone)) { $status.Timezone } else { 'UTC' }

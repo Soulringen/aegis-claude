@@ -461,6 +461,9 @@ function Restore-AegisBackup {
         } elseif ($stName -eq 'windows-claude-autostart-v1') {
             Restore-AegisClaudeAutostartState -StateData $stParsed.Data
             [void]$restoredStates.Add($stName)
+        } elseif ($stName -eq 'windows-claude-update-shield-v1') {
+            Restore-AegisDesktopMsixShieldState -StateData $stParsed.Data
+            [void]$restoredStates.Add($stName)
         }
     }
 

@@ -35,6 +35,7 @@ param(
     [switch]$BrowserShortcut,
     [switch]$ReplaceStoreDesktop,
     [switch]$InstallDesktop,
+    [switch]$UpdateDesktop,
     [switch]$RepairTime,
     [switch]$Apply,
     [switch]$Force,
@@ -302,11 +303,48 @@ function Show-AegisLocalAudit {
     } elseif ($desk.Installed) {
         $launcherReady = (-not [string]::IsNullOrWhiteSpace($rt.DesktopLauncher))
         $kindText = Get-AegisInstallKindText $desk.Kind
+        $verText = if (-not [string]::IsNullOrWhiteSpace($desk.Version)) { " v$($desk.Version)" } else { '' }
         Write-AegisBadge -Status $(if ($launcherReady) { 'ok' } else { 'info' }) -Label 'Claude Desktop' -Detail (
             Select-Text `
-                "Установлен ($kindText) · защищённый запуск: $(if ($launcherReady) { 'готов' } else { 'будет создан в [2]' })" `
-                "Installed ($kindText) · protected launch: $(if ($launcherReady) { 'ready' } else { 'created via [2]' })"
+                "Установлен ($kindText$verText) · защищённый запуск: $(if ($launcherReady) { 'готов' } else { 'будет создан в [2]' })" `
+                "Installed ($kindText$verText) · protected launch: $(if ($launcherReady) { 'ready' } else { 'created via [2]' })"
         )
+        $msixShield = Get-AegisDesktopMsixShieldStatus
+        $shieldLabel = Select-Text 'Защита от Store (MSIX)' 'MSIX Store block'
+        if ($msixShield.StagedMsixPresent) {
+            Write-AegisBadge -Status 'warn' -Label $shieldLabel -Detail (
+                Select-Text 'В %TEMP%\ClaudeModernInstaller скачан Claude.msix (риск авто-перехода в Store) — заблокируйте в [2]' 'Staged Claude.msix found in %TEMP%\ClaudeModernInstaller — block auto-Store migration via [2]'
+            )
+            Add-AegisAdvice `
+                -ProblemRu 'Claude Desktop скачал в фоне пакет Claude.msix и готовит переход на версию Microsoft Store' `
+                -ProblemEn 'Claude Desktop downloaded a staged Claude.msix package and prepared an automatic Microsoft Store migration' `
+                -ActionRu 'Выполните пункт [2] — Aegis удалит Claude.msix и отключит авто-переход в Store' `
+                -ActionEn 'Run option [2] — Aegis will delete Claude.msix and disable automatic Store migration'
+        } elseif (-not $msixShield.Active) {
+            Write-AegisBadge -Status 'warn' -Label $shieldLabel -Detail (
+                Select-Text 'Автообновление в Store не заблокировано — включите защиту в [2]' 'Auto-migration to Microsoft Store is not blocked yet — enable via [2]'
+            )
+            Add-AegisAdvice `
+                -ProblemRu 'Фоновый переход Claude Desktop на версию Microsoft Store ещё не заблокирован' `
+                -ProblemEn 'Background Claude Desktop migration to Microsoft Store is not blocked yet' `
+                -ActionRu 'Выполните пункт [2], чтобы закрепить классическую .exe-версию и обновлять её безопасно через Aegis' `
+                -ActionEn 'Run option [2] to lock the classic .exe channel and update safely via Aegis'
+        } else {
+            Write-AegisBadge -Status 'ok' -Label $shieldLabel -Detail (
+                Select-Text 'Активна (фоновая подмена на Microsoft Store отключена, обновления через [2])' 'Active (silent Microsoft Store replacement disabled, safe updates via [2])'
+            )
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($ObservedCountry) -and $null -ne $script:LastNetworkReport -and $script:LastNetworkReport.RouteVerified) {
+            $sysPxAudit = Get-AegisSystemProxy
+            $relAudit = Get-AegisClassicDesktopReleaseInfo -RouteMode $script:LastNetworkReport.SelectedRoute -SysProxy $sysPxAudit -InstalledVersion $desk.Version
+            if ($relAudit.Ok -and $relAudit.UpdateAvailable) {
+                Write-AegisBadge -Status 'info' -Label (Select-Text 'Обновление Desktop' 'Desktop update') -Detail (
+                    Select-Text "Доступна классическая сборка v$($desk.Version) → v$($relAudit.LatestVersion) (обновите безопасно в [2] без Store)" "New classic build v$($desk.Version) → v$($relAudit.LatestVersion) available (update safely via [2] without Store)"
+                )
+            }
+        }
+
         $autoStart = Get-AegisClaudeAutostartStatus
         if ($autoStart.Enabled) {
             Write-AegisBadge -Status 'warn' -Label (Select-Text 'Автозагрузка Claude' 'Claude auto-start') -Detail (
@@ -477,9 +515,11 @@ function Render-AegisDashboard {
     }
 
     $deskDash = Find-AegisClaudeDesktop
+    $msixDash = Get-AegisDesktopMsixShieldStatus
+    $msixUnshielded = ($deskDash.Installed -and -not $msixDash.Active)
     $portDash = Get-AegisLocalProxyPortAudit
     $tzExposed = ($nt.SensitiveTimeZone -and -not $rt.Active)
-    $envOk = ($nt.NtpHealthy -and $cfg.Healthy -and -not $tzExposed -and -not $deskDash.BlockedStore -and -not $portDash.Exposed)
+    $envOk = ($nt.NtpHealthy -and $cfg.Healthy -and -not $tzExposed -and -not $deskDash.BlockedStore -and -not $portDash.Exposed -and -not $msixUnshielded)
     $envLabel = Select-Text 'Параметры среды' 'Environment'
     if ($envOk) {
         $tzPart = if ($nt.SensitiveTimeZone) { Select-Text 'пояс ОС изолирован' 'OS timezone isolated' } else { Select-Text "пояс ОС: $($nt.SystemTimeZone)" "OS timezone: $($nt.SystemTimeZone)" }
@@ -487,6 +527,11 @@ function Render-AegisDashboard {
     } else {
         $parts = New-Object System.Collections.Generic.List[string]
         if ($deskDash.BlockedStore) { [void]$parts.Add((Select-Text 'удалите Claude из Microsoft Store' 'uninstall Microsoft Store Claude')) }
+        if ($msixDash.StagedMsixPresent) {
+            [void]$parts.Add((Select-Text 'скачан Claude.msix (заблокируйте в [2])' 'staged Claude.msix (block in [2])'))
+        } elseif ($msixUnshielded) {
+            [void]$parts.Add((Select-Text 'авто-MSIX не заблокирован ([2])' 'auto-MSIX not blocked ([2])'))
+        }
         if ($portDash.Exposed) {
             $portNums = ($portDash.PortNumbers -join ', ')
             [void]$parts.Add((Select-Text "порт прокси $portNums" "proxy port $portNums"))
@@ -522,10 +567,13 @@ function Invoke-ActionCheck {
 
     if ($AsJson) {
         $obsCountry = if ($null -ne $netRep) { $netRep.CountryCode } else { '' }
+        $deskJson = Find-AegisClaudeDesktop
         $payload = [ordered]@{
-            version        = '2.0.0'
-            runtime        = Get-AegisRuntimeProfileStatus
-            system_proxy   = Get-AegisSystemProxy
+            version         = '2.0.0'
+            runtime         = Get-AegisRuntimeProfileStatus
+            desktop_version = $deskJson.Version
+            msix_shield     = Get-AegisDesktopMsixShieldStatus
+            system_proxy    = Get-AegisSystemProxy
             proxy_ports    = Get-AegisLocalProxyPortAudit
             hidden_proxies = @(Get-AegisHiddenProxyAudit)
             network_time   = Get-AegisNetworkTimeStatus -ObservedCountry $obsCountry
@@ -572,6 +620,11 @@ function Invoke-ActionRepair {
     $cfgAudit   = Test-AegisClaudeConfigs -ProjectDir $Project
     $ntStatus   = Get-AegisNetworkTimeStatus -ObservedCountry $netRep.CountryCode
     $routeName  = Format-AegisRouteName $netRep.SelectedRoute
+    $sysPxPlan  = Get-AegisSystemProxy
+    $relPlan    = $null
+    if ($deskInfo.Installed -and $netRep.RouteVerified) {
+        $relPlan = Get-AegisClassicDesktopReleaseInfo -RouteMode $netRep.SelectedRoute -SysProxy $sysPxPlan -InstalledVersion $deskInfo.Version
+    }
 
     Write-AegisSection (Select-Text 'План изменений' 'Planned changes')
     if ($cliTargets.Count -gt 0) {
@@ -589,11 +642,23 @@ function Invoke-ActionRepair {
                 'Unsafe Microsoft Store version detected — automatic replacement with the protected classic Anthropic build is available'
         )
     } elseif ($deskInfo.Installed) {
+        $verNote = if (-not [string]::IsNullOrWhiteSpace($deskInfo.Version)) { " v$($deskInfo.Version)" } else { '' }
         Write-AegisBadge -Status 'active' -Label (Select-Text 'Защита Desktop' 'Desktop guard') -Detail (
             Select-Text `
-                "Защищённый запуск Claude Desktop (Kill-Switch + TZ=$($netRep.RecommendedTimezone) + отключение автозапуска с ОС)" `
-                "Protected Claude Desktop launch (Kill-Switch + TZ=$($netRep.RecommendedTimezone) + disable OS auto-start)"
+                "Защищённый запуск Claude Desktop$verNote (Kill-Switch + TZ=$($netRep.RecommendedTimezone) + блок авто-перехода в Store)" `
+                "Protected Claude Desktop$verNote launch (Kill-Switch + TZ=$($netRep.RecommendedTimezone) + Microsoft Store auto-migration block)"
         )
+        if ($null -ne $relPlan -and $relPlan.Ok) {
+            if ($relPlan.UpdateAvailable) {
+                Write-AegisBadge -Status 'warn' -Label (Select-Text 'Обновление Desktop' 'Desktop update') -Detail (
+                    Select-Text "Доступна новая классическая версия v$($relPlan.InstalledVersion) → v$($relPlan.LatestVersion) (без Microsoft Store, вход сохранится)" "New classic version v$($relPlan.InstalledVersion) → v$($relPlan.LatestVersion) available (non-Store, keeps sign-in)"
+                )
+            } else {
+                Write-AegisBadge -Status 'ok' -Label (Select-Text 'Версия Desktop' 'Desktop version') -Detail (
+                    Select-Text "Установлена актуальная классическая сборка (v$($relPlan.InstalledVersion))" "Latest classic build is already installed (v$($relPlan.InstalledVersion))"
+                )
+            }
+        }
     } else {
         Write-AegisBadge -Status 'info' -Label (Select-Text 'Защита Desktop' 'Desktop guard') -Detail (
             Select-Text `
@@ -627,6 +692,7 @@ function Invoke-ActionRepair {
     $makeBrowserShortcut = [bool]$BrowserShortcut
     $doReplaceStore = [bool]$ReplaceStoreDesktop
     $doInstallDesktop = [bool]$InstallDesktop
+    $doUpdateDesktop = [bool]$UpdateDesktop
     $fixNtp = [bool]$RepairTime
 
     if ($InteractiveMode -and -not $Apply) {
@@ -673,6 +739,12 @@ function Invoke-ActionRepair {
                 -DefaultYes $false
         }
         if ($doInstallDesktop) { $makeShortcut = $true }
+        if (-not $doReplaceStore -and $deskInfo.Installed -and $null -ne $relPlan -and $relPlan.Ok -and $relPlan.UpdateAvailable -and -not $doUpdateDesktop) {
+            $doUpdateDesktop = Read-AegisConfirm `
+                -PromptRu "Обновить классический Claude Desktop (v$($relPlan.InstalledVersion) → v$($relPlan.LatestVersion)) через прокси без Microsoft Store (вход и чаты сохранятся)?" `
+                -PromptEn "Update classic Claude Desktop (v$($relPlan.InstalledVersion) → v$($relPlan.LatestVersion)) via proxy without Microsoft Store (sign-in & chats kept)?" `
+                -DefaultYes $true
+        }
         if (-not $doReplaceStore -and $deskInfo.Installed -and -not $makeShortcut) {
             $makeShortcut = Read-AegisConfirm `
                 -PromptRu 'Создать защищённый ярлык «Claude (Aegis Protected)» на Рабочем столе (обычный незащищённый ярлык будет убран)?' `
@@ -725,6 +797,18 @@ function Invoke-ActionRepair {
         }
     }
 
+    if ($doUpdateDesktop -and $deskInfo.Installed -and $netRep.RouteVerified -and $null -ne $relPlan -and $relPlan.Ok -and $relPlan.UpdateAvailable) {
+        Write-AegisSection (Select-Text 'Безопасное обновление классического Claude Desktop (без Microsoft Store)' 'Updating classic Claude Desktop safely (non-Store)')
+        $updRes = Update-AegisClassicClaudeDesktop -RouteMode $netRep.SelectedRoute -SysProxy $sysPxNow -ReleaseInfo $relPlan -OnStep $stepCb
+        if ($updRes.Ok) {
+            Write-AegisBadge -Status 'ok' -Label 'Claude Desktop' -Detail (
+                Select-Text "Обновлён до классической версии v$($updRes.Version) с сохранением входа ($($updRes.ExePath))" "Updated to classic v$($updRes.Version) with sign-in preserved ($($updRes.ExePath))"
+            )
+        } else {
+            Write-AegisBadge -Status 'err' -Label 'Claude Desktop' -Detail $updRes.Error
+        }
+    }
+
     $session = New-AegisBackupSession -Reason 'runtime-guard'
     $quickTrace = Invoke-AegisCloudflareTrace -RouteMode $netRep.SelectedRoute -SysProxy $sysPxNow
     if ($quickTrace.Ok) {
@@ -755,6 +839,9 @@ function Invoke-ActionRepair {
     }
     if ($rtResult.AutostartDisabled) {
         Write-AegisBadge -Status 'ok' -Label (Select-Text 'Автозапуск с ОС' 'OS auto-start') -Detail (Select-Text 'Отключён для Claude Desktop (защита от старта раньше VPN)' 'Disabled for Claude Desktop (prevents launching before VPN)')
+    }
+    if ($rtResult.DesktopInstalled) {
+        Write-AegisBadge -Status 'ok' -Label (Select-Text 'Защита от Store (MSIX)' 'MSIX Store block') -Detail (Select-Text 'Фоновый переход на Microsoft Store заблокирован · обновление классического .exe доступно через [2]' 'Silent Microsoft Store migration blocked · safe classic .exe updates available via [2]')
     }
     if (-not [string]::IsNullOrWhiteSpace($rtResult.BrowserShortcut)) {
         Write-AegisBadge -Status 'ok' -Label (Select-Text 'Ярлык браузера' 'Browser shortcut') -Detail ("$($rtResult.BrowserShortcut) (TZ=$($rtResult.Timezone), $($rtResult.BrowserLang))")

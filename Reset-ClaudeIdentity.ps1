@@ -726,6 +726,7 @@ foreach ($root in @(
 }
 
 Add-CacheBreakTargets -List $raw -Dir (Join-Path $env:TEMP 'claude')
+Add-CacheBreakTargets -List $raw -Dir (Join-Path $env:TEMP 'ClaudeModernInstaller')
 
 # Isolated Aegis browser profile (cookies & localStorage ajs_anonymous_id for claude.ai)
 $aegisHomeDir = if (-not [string]::IsNullOrWhiteSpace($env:AEGIS_CLAUDE_HOME)) {
@@ -764,6 +765,7 @@ $install = Join-Path $env:LOCALAPPDATA 'AnthropicClaude'
 if (Test-Path -LiteralPath $install) {
     Get-ChildItem -LiteralPath $install -Force -File -Filter 'Squirrel-*.log' -ErrorAction SilentlyContinue |
         ForEach-Object { Add-UniquePath -List $raw -Path $_.FullName }
+    Add-UniquePath -List $raw -Path (Join-Path $install 'packages\.betaId')
 }
 
 $targets = New-Object System.Collections.Generic.List[string]
